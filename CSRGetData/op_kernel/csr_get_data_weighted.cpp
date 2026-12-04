@@ -1,9 +1,16 @@
 /* -------------------------------------------------------------------------
- * CSRGetDataWeighted AscendC kernel (vectorized first-match lookup).
+ * CSRGetDataWeighted AscendC kernel.
  *
- * Same tile scan as CSRGetData.  The matched entry position j yields
- * eid = data[j] (or j when `data` is absent), and the result is
+ * Same tiled / run-grouped search as CSRGetData.  The matched entry position
+ * j yields eid = data[j] (or j when `data` is absent), and the result is
  * weights[eid]; missing pairs get `filler`.
+ *
+ * P1 + P2:
+ *   - rows/cols staged into UB in blocks, equal-row runs searched with the
+ *     row segment resident in UB;
+ *   - degree <= kTile: one vector compare per query;
+ *   - larger rows: sortedness is detected in-kernel (verdict cached per row),
+ *     sorted rows use lower_bound on UB or GM, unsorted rows a linear scan.
  * ------------------------------------------------------------------------- */
 #include "kernel_operator.h"
 #include "csr_get_data_weighted_tiling.h"
@@ -14,7 +21,15 @@ using namespace csr_lookup;
 
 namespace {
 
-constexpr uint32_t kOutChunk = 512;  // results staged in UB per MTE3 flush
+constexpr uint32_t kMetaPairs = 1024;
+constexpr uint32_t kOutChunk = 2048;
+
+template <typename IdxT>
+struct WeightedUbCaps {
+    static constexpr uint32_t kRowBytes = (sizeof(IdxT) == sizeof(int32_t)) ? 48U * 1024U : 32U * 1024U;
+    static constexpr uint32_t kDataBytes = kRowBytes;
+    static constexpr uint32_t kWeightBytes = kRowBytes;
+};
 
 template <typename IdxT>
 class CsrGetDataWeightedKernel {
@@ -35,23 +50,52 @@ class CsrGetDataWeightedKernel {
         }
         outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out), static_cast<uint64_t>(t.outLen));
 
-        pipe_.InitBuffer(idxBuf_, kTile * sizeof(IdxT));
-        pipe_.InitBuffer(outBuf_, kOutChunk * sizeof(float));
-        pipe_.InitBuffer(maskBuf_, kMaskBytes);
-        if constexpr (sizeof(IdxT) == sizeof(int64_t)) {
-            pipe_.InitBuffer(lowBuf_, kTile * sizeof(int32_t));
-            pipe_.InitBuffer(highBuf_, kTile * sizeof(int32_t));
-            pipe_.InitBuffer(lowMaskBuf_, kMaskBytes);
-            pipe_.InitBuffer(highMaskBuf_, kMaskBytes);
+        pipe_.InitBuffer(metaRowsBuf_, kMetaPairs * sizeof(IdxT));
+        pipe_.InitBuffer(metaColsBuf_, kMetaPairs * sizeof(IdxT));
+        pipe_.InitBuffer(rowBuf_, WeightedUbCaps<IdxT>::kRowBytes);
+        if (t.hasData != 0) {
+            pipe_.InitBuffer(dataBuf_, WeightedUbCaps<IdxT>::kDataBytes);
+        } else {
+            pipe_.InitBuffer(weightBuf_, WeightedUbCaps<IdxT>::kWeightBytes);
         }
-        idxLocal_ = idxBuf_.Get<IdxT>();
-        outLocal_ = outBuf_.Get<float>();
+        pipe_.InitBuffer(maskBuf_, LookupTraits<IdxT>::kMaskBytes);
+        if constexpr (sizeof(IdxT) == sizeof(int64_t)) {
+            pipe_.InitBuffer(lowBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
+            pipe_.InitBuffer(highBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
+            pipe_.InitBuffer(lowMaskBuf_, LookupTraits<IdxT>::kMaskBytes);
+            pipe_.InitBuffer(highMaskBuf_, LookupTraits<IdxT>::kMaskBytes);
+        } else {
+            pipe_.InitBuffer(detOffBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
+            pipe_.InitBuffer(detWorkBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
+        }
+        pipe_.InitBuffer(outBuf_, kOutChunk * sizeof(float));
+
+        metaRows_ = metaRowsBuf_.Get<IdxT>();
+        metaCols_ = metaColsBuf_.Get<IdxT>();
+        rowLocal_ = rowBuf_.Get<IdxT>();
+        if (t.hasData != 0) {
+            dataLocal_ = dataBuf_.Get<IdxT>();
+        } else {
+            weightsLocal_ = weightBuf_.Get<float>();
+        }
         maskLocal_ = maskBuf_.Get<uint8_t>();
         if constexpr (sizeof(IdxT) == sizeof(int64_t)) {
             lowLocal_ = lowBuf_.Get<int32_t>();
             highLocal_ = highBuf_.Get<int32_t>();
             lowMaskLocal_ = lowMaskBuf_.Get<uint8_t>();
             highMaskLocal_ = highMaskBuf_.Get<uint8_t>();
+        } else {
+            detOff_ = detOffBuf_.Get<int32_t>();
+            detWork_ = detWorkBuf_.Get<int32_t>();
+        }
+        outLocal_ = outBuf_.Get<float>();
+
+        rowCap_ = WeightedUbCaps<IdxT>::kRowBytes / sizeof(IdxT);
+        if (t.hasData == 0) {
+            const uint32_t weightCap = WeightedUbCaps<IdxT>::kWeightBytes / sizeof(float);
+            if (weightCap < rowCap_) {
+                rowCap_ = weightCap;
+            }
         }
     }
 
@@ -62,70 +106,274 @@ class CsrGetDataWeightedKernel {
         const int64_t pairEnd = t_.outLen * (blockIdx + 1) / blockNum;
         outBase_ = pairBegin;
         outStage_ = 0;
+        cacheValid_ = false;
 
-        for (int64_t i = pairBegin; i < pairEnd; ++i) {
-            const uint64_t rPos = (t_.rowStride != 0) ? static_cast<uint64_t>(i) : 0;
-            const uint64_t cPos = (t_.colStride != 0) ? static_cast<uint64_t>(i) : 0;
-            const IdxT rowId = rowsGm_.GetValue(rPos);
-            const IdxT colId = colsGm_.GetValue(cPos);
+        for (int64_t blockStart = pairBegin; blockStart < pairEnd; blockStart += kMetaPairs) {
+            const int64_t remaining = pairEnd - blockStart;
+            const uint32_t blockLen = static_cast<uint32_t>(
+                remaining < static_cast<int64_t>(kMetaPairs) ? remaining : kMetaPairs);
+            LoadMeta(blockStart, blockLen);
 
-            float result = t_.filler;
-            if (rowId >= 0 && static_cast<int64_t>(rowId) < t_.numRows) {
-                int64_t start = static_cast<int64_t>(indptrGm_.GetValue(static_cast<uint64_t>(rowId)));
-                int64_t stop = static_cast<int64_t>(indptrGm_.GetValue(static_cast<uint64_t>(rowId) + 1));
-                if (start < 0) {
-                    start = 0;
+            uint32_t i = 0;
+            while (i < blockLen) {
+                const IdxT rowId = metaRows_.GetValue(i);
+                uint32_t j = i + 1;
+                while (j < blockLen && metaRows_.GetValue(j) == rowId) {
+                    ++j;
                 }
-                if (stop > t_.nnz) {
-                    stop = t_.nnz;
-                }
-                bool found = false;
-                for (int64_t base = start; base < stop; base += kTile) {
-                    const int64_t remaining = stop - base;
-                    const uint32_t len = (remaining < static_cast<int64_t>(kTile))
-                                             ? static_cast<uint32_t>(remaining)
-                                             : kTile;
-                    CopyTile<IdxT>(idxLocal_, indicesGm_, base, len);
-                    BuildEqMask<IdxT>(idxLocal_, colId, maskLocal_, lowLocal_, highLocal_,
-                                      lowMaskLocal_, highMaskLocal_);
-                    SetFlag<HardEvent::V_S>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                    ClearTailMask(len, maskLocal_);
-
-                    const LocalTensor<uint64_t> words = maskLocal_.ReinterpretCast<uint64_t>();
-                    const uint32_t wordCount = (len + 63U) / 64U;
-                    int64_t matchPos = 0;
-                    for (uint32_t word = 0; word < wordCount; ++word) {
-                        const uint64_t bits = words.GetValue(word);
-                        if (bits != 0) {
-                            const uint32_t bit = static_cast<uint32_t>(GetSFFValue<1>(bits));
-                            matchPos = base + static_cast<int64_t>(word) * 64 + static_cast<int64_t>(bit);
-                            found = true;
-                            break;
-                        }
-                    }
-                    EndOfTile();
-                    if (found) {
-                        const int64_t eid = (t_.hasData != 0)
-                                                ? static_cast<int64_t>(dataGm_.GetValue(static_cast<uint64_t>(matchPos)))
-                                                : matchPos;
-                        if (eid >= 0 && eid < t_.nnz) {
-                            result = weightsGm_.GetValue(static_cast<uint64_t>(eid));
-                        }
-                        break;
-                    }
-                }
-            }
-            outLocal_.SetValue(outStage_, result);
-            ++outStage_;
-            if (outStage_ == kOutChunk) {
-                FlushOut();
+                ProcessRun(rowId, blockStart + i, blockStart + j, i, j);
+                i = j;
             }
         }
         FlushOut();
     }
 
  private:
+    __aicore__ inline void LoadMeta(int64_t base, uint32_t len) {
+        bool usedMte2 = false;
+        bool usedVector = false;
+        if (t_.rowStride != 0U) {
+            const DataCopyExtParams copyParams{1, len * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+            DataCopyPad(metaRows_, rowsGm_[static_cast<uint64_t>(base)], copyParams,
+                        DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+            usedMte2 = true;
+        } else {
+            FillConst(metaRows_, rowsGm_.GetValue(0), len);
+            usedVector = true;
+        }
+        if (t_.colStride != 0U) {
+            const DataCopyExtParams copyParams{1, len * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+            DataCopyPad(metaCols_, colsGm_[static_cast<uint64_t>(base)], copyParams,
+                        DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+            usedMte2 = true;
+        } else {
+            FillConst(metaCols_, colsGm_.GetValue(0), len);
+            usedVector = true;
+        }
+        if (usedMte2) {
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        }
+        if (usedVector) {
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        }
+    }
+
+    __aicore__ inline void FillConst(const LocalTensor<IdxT>& dst, IdxT value, uint32_t len) {
+        if constexpr (sizeof(IdxT) == sizeof(int32_t)) {
+            Duplicate(dst, value, static_cast<int32_t>(len));
+        } else {
+            for (uint32_t i = 0; i < len; ++i) {
+                dst.SetValue(i, value);
+            }
+        }
+    }
+
+    // Copy the row segment into UB; also stage data (hasData) or weights
+    // (no data: eid is the stored position, so weights share the row range).
+    __aicore__ inline bool EnsureRowCached(IdxT rowId, int64_t start, int64_t deg) {
+        if (cacheValid_ && cachedRow_ == rowId && cachedStart_ == start && cachedLen_ == deg) {
+            return true;
+        }
+        if (deg > static_cast<int64_t>(rowCap_)) {
+            cacheValid_ = false;
+            return false;
+        }
+        const uint32_t len = static_cast<uint32_t>(deg);
+        const DataCopyExtParams copyParams{1, len * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+        const DataCopyPadExtParams<IdxT> padParams{false, 0, 0, 0};
+        DataCopyPad(rowLocal_, indicesGm_[static_cast<uint64_t>(start)], copyParams, padParams);
+        if (t_.hasData != 0) {
+            DataCopyPad(dataLocal_, dataGm_[static_cast<uint64_t>(start)], copyParams, padParams);
+        } else {
+            const DataCopyExtParams wParams{1, len * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+            DataCopyPad(weightsLocal_, weightsGm_[static_cast<uint64_t>(start)], wParams,
+                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+        }
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        cachedRow_ = rowId;
+        cachedStart_ = start;
+        cachedLen_ = deg;
+        cacheValid_ = true;
+        cachedSorted_ = 0;  // unknown until checked
+        return true;
+    }
+
+    // Sortedness check over the UB-resident row (verdict cached with the row);
+    // rows larger than the UB cache are streamed from GM.
+    __aicore__ inline bool RowIsSorted(IdxT rowId, int64_t start, int64_t deg) {
+        if (deg > static_cast<int64_t>(rowCap_)) {
+            if (streamValid_ && streamRow_ == rowId) {
+                return streamSorted_ > 0;
+            }
+            cacheValid_ = false;
+            cachedSorted_ = 0;
+            const bool sorted = CheckRowSortedGm<IdxT>(indicesGm_, rowLocal_, start, start + deg,
+                                                       detOff_, detWork_, maskLocal_);
+            streamValid_ = true;
+            streamRow_ = rowId;
+            streamSorted_ = sorted ? 1 : -1;
+            return sorted;
+        }
+        if (!EnsureRowCached(rowId, start, deg)) {
+            return false;
+        }
+        if (cachedSorted_ != 0) {
+            return cachedSorted_ > 0;
+        }
+        const bool sorted = CheckRowSorted<IdxT>(rowLocal_, static_cast<uint32_t>(deg),
+                                                 detOff_, detWork_, maskLocal_);
+        cachedSorted_ = sorted ? 1 : -1;
+        return sorted;
+    }
+
+    __aicore__ inline void ProcessRun(
+        IdxT rowId, int64_t pairBegin, int64_t pairEnd, uint32_t localBegin, uint32_t localEnd) {
+        (void)pairBegin;
+        (void)pairEnd;
+        const uint32_t runLen = localEnd - localBegin;
+        int64_t start = 0;
+        int64_t stop = 0;
+        if (rowId < 0 || static_cast<int64_t>(rowId) >= t_.numRows) {
+            EmitFiller(runLen);
+            return;
+        }
+        start = static_cast<int64_t>(indptrGm_.GetValue(static_cast<uint64_t>(rowId)));
+        stop = static_cast<int64_t>(indptrGm_.GetValue(static_cast<uint64_t>(rowId) + 1));
+        ClampRange(t_.nnz, &start, &stop);
+        const int64_t deg = stop - start;
+        if (deg <= 0) {
+            EmitFiller(runLen);
+            return;
+        }
+
+        constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
+        if (deg <= static_cast<int64_t>(kTile)) {
+            EnsureRowCached(rowId, start, deg);
+            for (uint32_t q = localBegin; q < localEnd; ++q) {
+                EmitFirstMatchUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
+            }
+            return;
+        }
+        // Large row: automatically check whether the UB-resident row is
+        // sorted; detection is only attempted for runs long enough to
+        // amortise it.
+        constexpr uint32_t kMinDetectRun = (sizeof(IdxT) == sizeof(int32_t)) ? 2U : 64U;
+        if (runLen >= kMinDetectRun && RowIsSorted(rowId, start, deg)) {
+            if (deg <= static_cast<int64_t>(rowCap_)) {
+                for (uint32_t q = localBegin; q < localEnd; ++q) {
+                    EmitLowerBoundUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
+                }
+            } else {
+                for (uint32_t q = localBegin; q < localEnd; ++q) {
+                    EmitLowerBoundGm(metaCols_.GetValue(q), start, stop);
+                }
+            }
+            return;
+        }
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            EmitLinearScan(metaCols_.GetValue(q), start, stop);
+        }
+    }
+
+    __aicore__ inline float WeightOf(int64_t eid) {
+        if (eid < 0 || eid >= t_.nnz) {
+            return t_.filler;
+        }
+        return weightsGm_.GetValue(static_cast<uint64_t>(eid));
+    }
+
+    // Result for a match at absolute pos / relative position rel in the cache.
+    __aicore__ inline float ResultAt(int64_t pos, uint32_t rel) {
+        if (t_.hasData != 0) {
+            return WeightOf(static_cast<int64_t>(dataLocal_.GetValue(rel)));
+        }
+        return weightsLocal_.GetValue(rel);
+    }
+
+    __aicore__ inline void EmitFirstMatchUb(IdxT colId, int64_t start, uint32_t deg) {
+        BuildEqMask<IdxT>(rowLocal_, colId, maskLocal_, lowLocal_, highLocal_,
+                          lowMaskLocal_, highMaskLocal_, deg);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        const LocalTensor<uint64_t> words = maskLocal_.ReinterpretCast<uint64_t>();
+        const uint32_t rel = FirstSetBit(words, deg);
+        float result = t_.filler;
+        if (rel < deg) {
+            result = ResultAt(start + rel, rel);
+        }
+        PushResult(result);
+    }
+
+    __aicore__ inline void EmitLowerBoundUb(IdxT colId, int64_t start, uint32_t deg) {
+        const uint32_t rel = LowerBoundUb(rowLocal_, 0, deg, colId);
+        float result = t_.filler;
+        if (rel < deg && rowLocal_.GetValue(rel) == colId) {
+            result = ResultAt(start + rel, rel);
+        }
+        PushResult(result);
+    }
+
+    __aicore__ inline void EmitLowerBoundGm(IdxT colId, int64_t start, int64_t stop) {
+        const int64_t pos = LowerBoundGm(indicesGm_, start, stop, colId);
+        float result = t_.filler;
+        if (pos < stop && indicesGm_.GetValue(static_cast<uint64_t>(pos)) == colId) {
+            const int64_t eid = (t_.hasData != 0) ? static_cast<int64_t>(dataGm_.GetValue(static_cast<uint64_t>(pos)))
+                                                  : pos;
+            result = WeightOf(eid);
+        }
+        PushResult(result);
+    }
+
+    __aicore__ inline void EmitLinearScan(IdxT colId, int64_t start, int64_t stop) {
+        constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
+        cacheValid_ = false;
+        cachedSorted_ = 0;
+        for (int64_t base = start; base < stop; base += kTile) {
+            const int64_t remaining = stop - base;
+            const uint32_t len = static_cast<uint32_t>(
+                remaining < static_cast<int64_t>(kTile) ? remaining : kTile);
+            const DataCopyExtParams copyParams{1, len * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+            DataCopyPad(rowLocal_, indicesGm_[static_cast<uint64_t>(base)], copyParams,
+                        DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            BuildEqMask<IdxT>(rowLocal_, colId, maskLocal_, lowLocal_, highLocal_,
+                              lowMaskLocal_, highMaskLocal_, len);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            const LocalTensor<uint64_t> words = maskLocal_.ReinterpretCast<uint64_t>();
+            const uint32_t rel = FirstSetBit(words, len);
+            if (rel < len) {
+                const int64_t pos = base + rel;
+                const int64_t eid = (t_.hasData != 0)
+                                        ? static_cast<int64_t>(dataGm_.GetValue(static_cast<uint64_t>(pos)))
+                                        : pos;
+                PushResult(WeightOf(eid));
+                return;
+            }
+        }
+        PushResult(t_.filler);
+    }
+
+    __aicore__ inline void PushResult(float value) {
+        outLocal_.SetValue(outStage_, value);
+        ++outStage_;
+        if (outStage_ == kOutChunk) {
+            FlushOut();
+        }
+    }
+
+    __aicore__ inline void EmitFiller(uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            PushResult(t_.filler);
+        }
+    }
+
     __aicore__ inline void FlushOut() {
         if (outStage_ == 0) {
             return;
@@ -142,21 +390,33 @@ class CsrGetDataWeightedKernel {
 
     CSRGetDataWeightedTilingData t_{};
     TPipe pipe_;
-    TBuf<TPosition::VECIN> idxBuf_;
-    TBuf<TPosition::VECOUT> outBuf_;
+    TBuf<TPosition::VECIN> metaRowsBuf_;
+    TBuf<TPosition::VECIN> metaColsBuf_;
+    TBuf<TPosition::VECIN> rowBuf_;
+    TBuf<TPosition::VECIN> dataBuf_;
+    TBuf<TPosition::VECIN> weightBuf_;
     TBuf<TPosition::VECCALC> maskBuf_;
     TBuf<TPosition::VECCALC> lowBuf_;
     TBuf<TPosition::VECCALC> highBuf_;
     TBuf<TPosition::VECCALC> lowMaskBuf_;
     TBuf<TPosition::VECCALC> highMaskBuf_;
+    TBuf<TPosition::VECCALC> detOffBuf_;
+    TBuf<TPosition::VECCALC> detWorkBuf_;
+    TBuf<TPosition::VECOUT> outBuf_;
 
-    LocalTensor<IdxT> idxLocal_;
-    LocalTensor<float> outLocal_;
+    LocalTensor<IdxT> metaRows_;
+    LocalTensor<IdxT> metaCols_;
+    LocalTensor<IdxT> rowLocal_;
+    LocalTensor<IdxT> dataLocal_;
+    LocalTensor<float> weightsLocal_;
     LocalTensor<uint8_t> maskLocal_;
     LocalTensor<int32_t> lowLocal_;
     LocalTensor<int32_t> highLocal_;
     LocalTensor<uint8_t> lowMaskLocal_;
     LocalTensor<uint8_t> highMaskLocal_;
+    LocalTensor<int32_t> detOff_;
+    LocalTensor<int32_t> detWork_;
+    LocalTensor<float> outLocal_;
 
     GlobalTensor<IdxT> indptrGm_;
     GlobalTensor<IdxT> indicesGm_;
@@ -168,6 +428,15 @@ class CsrGetDataWeightedKernel {
 
     int64_t outBase_ = 0;
     uint32_t outStage_ = 0;
+    uint32_t rowCap_ = 0;
+    bool cacheValid_ = false;
+    IdxT cachedRow_ = 0;
+    int64_t cachedStart_ = 0;
+    int64_t cachedLen_ = 0;
+    int8_t cachedSorted_ = 0;  // 0 unknown, 1 sorted, -1 unsorted
+    bool streamValid_ = false;
+    IdxT streamRow_ = 0;
+    int8_t streamSorted_ = 0;
 };
 
 }  // namespace

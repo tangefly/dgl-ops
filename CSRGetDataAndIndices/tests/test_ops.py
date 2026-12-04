@@ -80,6 +80,62 @@ def check(name, got_lists, want):
         print(f"  PASS [{name}]")
 
 
+def run_sorted_flag(dtype):
+    """Multi-tile rows: lower_bound ranges (sorted) and linear scan (unsorted)."""
+    tag = str(dtype).split(".")[-1]
+    rng = np.random.RandomState(1)
+    # fully sorted CSR: 6000 elements with a duplicated column, 5000 sorted,
+    # and an identity row
+    row0 = np.sort(rng.randint(0, 30000, 6000))
+    row0[100] = row0[99]
+    row1 = np.sort(rng.randint(0, 30000, 5000))
+    row2 = np.arange(6000, dtype=np.int64)
+    indptr = np.array([0, 6000, 11000, 17000], dtype=np.int64)
+    indices = np.concatenate([row0, row1, row2])
+    nnz = len(indices)
+    data_np = np.random.RandomState(7).permutation(nnz).astype(np.int64)
+
+    # long runs of queries on the same row + misses
+    rows = np.concatenate([np.zeros(96, dtype=np.int64),
+                           np.ones(96, dtype=np.int64),
+                           np.full(96, 2, dtype=np.int64)])
+    cols = np.concatenate([
+        row0[rng.randint(0, 6000, size=48)],
+        row0[99:101].repeat(24),               # duplicated column, 24 queries
+        row1[rng.randint(0, 5000, size=48)],
+        row1[0:2].repeat(24),
+        row2[rng.randint(0, 6000, size=48)],
+        np.arange(48, dtype=np.int64) * 100,   # unique columns in a sorted row
+    ]).astype(np.int64)
+
+    indptr_t, indices_t = to_dev(indptr, dtype), to_dev(indices, dtype)
+    rows_t, cols_t = to_dev(rows, dtype), to_dev(cols, dtype)
+
+    for has_data in (True, False):
+        data_t = to_dev(data_np, dtype) if has_data else None
+        want = ref_and_indices(indptr, indices, rows, cols, data_np if has_data else None)
+        got = custom_ops_lib.csr_get_data_and_indices(
+            indptr_t, indices_t, rows_t, cols_t, data_t)
+        check(f"and_indices/{tag}/data={has_data}", got, want)
+
+    # unsorted multi-tile row: only the linear-scan path is valid
+    row1u = rng.randint(0, 30000, 5000)
+    row1u[1] = row1u[0]
+    indices_u = np.concatenate([row0, row1u, row2])
+    cols_u = np.concatenate([
+        row0[rng.randint(0, 6000, size=48)],
+        row1u[rng.randint(0, 5000, size=48)],
+        row1u[0:2].repeat(24),
+        row2[rng.randint(0, 6000, size=48)],
+        np.arange(96, dtype=np.int64) * 100,
+    ]).astype(np.int64)
+    want = ref_and_indices(indptr, indices_u, rows, cols_u, data_np)
+    got = custom_ops_lib.csr_get_data_and_indices(
+        indptr_t, to_dev(indices_u, dtype), rows_t, to_dev(cols_u, dtype),
+        to_dev(data_np, dtype))
+    check(f"and_indices/{tag}/unsorted_multitile", got, want)
+
+
 def run_dtype(dtype):
     tag = str(dtype).split(".")[-1]
     # multigraph with duplicated columns inside rows, unsorted
@@ -118,6 +174,15 @@ def run_dtype(dtype):
         to_dev(data_np, dtype))
     check(f"and_indices/{tag}/broadcast_cols", got, want)
 
+    # out-of-range rows are skipped
+    bad_rows = np.array([-1, 64, -5, 0, 63], dtype=np.int64)
+    bad_cols = np.array([0, 5, 7, 1, 95], dtype=np.int64)
+    want = ref_and_indices(indptr, indices, bad_rows, bad_cols, data_np)
+    got = custom_ops_lib.csr_get_data_and_indices(
+        indptr_t, indices_t, to_dev(bad_rows, dtype), to_dev(bad_cols, dtype),
+        to_dev(data_np, dtype))
+    check(f"and_indices/{tag}/out_of_range", got, want)
+
     # a single pair against a very long row (multi-tile compare, > kTile)
     long_ip = np.array([0, 700, 1500], dtype=np.int64)
     long_ix = np.concatenate([
@@ -134,10 +199,41 @@ def run_dtype(dtype):
         check(f"and_indices/{tag}/longrow_c{c}", got, want)
 
 
+def run_large_ids(dtype):
+    """int64 ids beyond 2^32 exercise the low/high split compare."""
+    if dtype != torch.int64:
+        return
+    base = 1 << 40
+    nrows, deg = 8, 200
+    indptr = np.arange(nrows + 1, dtype=np.int64) * deg
+    indices = (base + np.sort(np.random.RandomState(2).randint(0, 10**6, nrows * deg))).astype(np.int64)
+    data_np = np.arange(nrows * deg, dtype=np.int64) + base
+    rows = np.repeat(np.arange(nrows, dtype=np.int64), 25)
+    cols = base + np.random.RandomState(3).randint(0, 10**6, nrows * 25).astype(np.int64)
+    want = ref_and_indices(indptr, indices, rows, cols, data_np)
+    got = custom_ops_lib.csr_get_data_and_indices(
+        to_dev(indptr, dtype), to_dev(indices, dtype), to_dev(rows, dtype),
+        to_dev(cols, dtype), to_dev(data_np, dtype))
+    check("and_indices/large_ids", got, want)
+
+    # duplicate columns in a large-id sorted row: all stored duplicates returned
+    indices[1] = indices[0]
+    rows = np.array([0, 0], dtype=np.int64)
+    cols = np.array([indices[0], indices[2]], dtype=np.int64)
+    want = ref_and_indices(indptr, indices, rows, cols, data_np)
+    got = custom_ops_lib.csr_get_data_and_indices(
+        to_dev(indptr, dtype), to_dev(indices, dtype), to_dev(rows, dtype),
+        to_dev(cols, dtype), to_dev(data_np, dtype))
+    check("and_indices/large_ids/dup", got, want)
+
+
 def main():
     print(f"npu available: {torch.npu.is_available()}")
     run_dtype(torch.int32)
     run_dtype(torch.int64)
+    run_sorted_flag(torch.int32)
+    run_sorted_flag(torch.int64)
+    run_large_ids(torch.int64)
     print(f"\nResult: {'FAILED=' + str(FAILED) if FAILED else 'ALL PASS'}")
     raise SystemExit(1 if FAILED else 0)
 
