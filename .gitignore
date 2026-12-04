@@ -43,6 +43,13 @@
 [Bb]uild-*/
 build_out/
 cmake-build-*/
+dist/
+*.egg-info/
+
+# Installed custom-op packages / test caches
+vendor/
+__pycache__/
+*.pyc
 
 # CMake generated files
 CMakeFiles/
@@ -67,3 +74,6 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Ascend runtime error dumps
+extra-info/

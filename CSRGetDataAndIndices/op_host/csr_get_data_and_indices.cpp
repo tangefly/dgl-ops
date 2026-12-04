@@ -137,8 +137,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
     tiling->idType = (indexDtype == ge::DT_INT32) ? kIdTypeInt32 : kIdTypeInt64;
 
     uint32_t maxCoreNum = 1;
+    size_t sysWorkspaceSize = 0;
     if (context->GetPlatformInfo() != nullptr) {
-        maxCoreNum = platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetCoreNumAiv();
+        platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+        maxCoreNum = platform.GetCoreNumAiv();
+        sysWorkspaceSize = static_cast<size_t>(platform.GetLibApiWorkSpaceSize());
     }
     if (maxCoreNum == 0) {
         maxCoreNum = 1;
@@ -147,9 +150,17 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
     tiling->blockNum = static_cast<uint32_t>(wantedCores);
     tiling->reserved = 0;
     context->SetBlockDim(tiling->blockNum);
+    if (tiling->blockNum > 1) {
+        // Cross-core SyncAll requires all cores to be resident (batch schedule).
+        context->SetScheduleMode(1);
+    }
 
     size_t* workspace = context->GetWorkspaceSizes(1);
-    workspace[0] = static_cast<size_t>(tiling->blockNum) * kCountStrideBytes;
+    if (workspace == nullptr) {
+        OP_LOGE(context->GetNodeName(), "workspace buffer is missing");
+        return ge::GRAPH_FAILED;
+    }
+    workspace[0] = static_cast<size_t>(tiling->blockNum) * kCountStrideBytes + sysWorkspaceSize;
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace optiling

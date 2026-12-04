@@ -56,14 +56,39 @@ bash build.sh                        # 产物：build_out/custom_opp_hce_aarch64
 安装后通过 `aclnnCSRGetDataAndIndices` 调用，头文件见
 `<install>/vendors/customize/op_api/include/aclnn_csr_get_data_and_indices.h`。
 
-## 实现说明
+## 实现说明（向量化版本）
 
 单 kernel 两阶段打包，保证输出顺序与 DGL CPU 实现一致：
 
 1. 每个 core 统计自己那段输入 pair 的命中数，写入 workspace（每核独占 128B
-   cache line），`DataCacheCleanAndInvalid` 刷出后执行跨核 `SyncAll`；
-2. 各 core 读取并前缀求和得到输出偏移；
-3. 重新扫描本段 pair，把命中三元组写入输出缓冲区；0 号 core 写 `out_count`。
+   cache line），`DataCacheCleanAndInvalid(SINGLE_CACHE_LINE/CACHELINE_OUT)`
+   刷出后执行跨核 `SyncAll`；
+2. 各 core 读取并前缀求和得到输出偏移；0 号 core 写 `out_count`；
+3. 重新扫描本段 pair，把命中三元组写入 UB 暂存区（256 条），
+   `DataCopyPad`（MTE3）批量写回输出缓冲区。
+
+行内扫描按 `kTile=512` 元素分块（`op_kernel/csr_lookup_common.h`）：
+`DataCopyPad` 搬入 indices → `Compares(EQ)` 得到打包位掩码（int64 先用
+`GatherMask` 拆低/高 32 位）→ 计数阶段 `GetBitCount` 求和，写出阶段
+`GetSFFValue` 逐位取出命中位置。
+
+工程要点（上板验证过的坑）：
+
+- workspace 必须加 `PlatformAscendC::GetLibApiWorkSpaceSize()` 的系统预留，
+  否则跨核 `SyncAll` 访问系统区会报 "invalid GM address"；
+- `SetBlockDim > 1` 时需 `context->SetScheduleMode(1)` 让所有核同时驻留；
+- 标量写 GM 的结果会留在 DCache，核间/回读不可见，统计量和输出都需 dcci 或
+  改走 MTE3 批量写回。
 
 `idType` 由 tiling 写入 TilingData，kernel 在 int32/int64 两个模板间运行时分派。
 写出位置超过 `nnz` 时截断（DGL 文档约定重复输入 pair 为 undefined）。
+
+## 测试
+
+```bash
+cd tests
+bash run.sh     # 构建 op -> 安装到 tests/vendor -> 编译 torch 扩展 -> 跑 NPU 用例
+```
+
+覆盖 int32/int64、data 可选、行内重复列（多重边）、乱序 indices、rows/cols
+广播、超过一块的长行（multi-tile）。

@@ -62,11 +62,28 @@ source /tmp/csr_vendor/vendors/customize/bin/set_env.bash
 # /tmp/csr_vendor/vendors/customize/op_api/include/aclnn_csr_get_data.h
 ```
 
-## 实现说明
+## 实现说明（向量化版本）
 
-- kernel 按输出元素切分到多个 AIV core，每核处理一段连续 pair，行内线性扫描（与
-  dgl-ascend 现有 Ascend 实现一致；`indices` 已排序时可进一步改为二分）。
+- kernel 按输出元素切分到多个 AIV core，每核处理一段连续 pair；行内按 `kTile=512`
+  元素分块（`op_kernel/csr_lookup_common.h`）：
+  1. `DataCopyPad` 把 indices 块搬入 UB；
+  2. `Compares(EQ)` 生成 1 bit/元素的打包掩码；int64 先用 `GatherMask` 内置
+     pattern 1/2 拆成低/高 int32 分别比较再 `And`；
+  3. 清零尾块无效位后，用 `GetSFFValue` 找第一个命中位置。
+- 结果先写入 UB 暂存区，再 `DataCopyPad`（MTE3）批量写回 GM。标量 `SetValue` 写
+  GM 会留在核内 DCache，直接写会导致回读不一致（实测非确定性丢结果），因此
+  统一走 MTE3。
 - `idType` 由 tiling 写入 TilingData，kernel 在 int32/int64 两个模板间运行时分派。
 - `data` 缺失（`CSRHasData == false`）时返回存储位置作为隐式 eid，与 DGL CPU/CUDA
   实现一致；现有 dgl-ascend host 用 `indices` 顶替 `data`，本工程未沿用该处理。
 - Weighted 仅支持 float32（Ascend 无 float64）；eid 越界时输出 `filler`。
+
+## 测试
+
+```bash
+cd tests
+bash run.sh     # 构建 op -> 安装到 tests/vendor -> 编译 torch 扩展 -> 跑 NPU 用例
+```
+
+覆盖 int32/int64、data 可选、weighted、rows/cols 广播、乱序 indices、行内重复列。
+
