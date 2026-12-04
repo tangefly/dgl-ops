@@ -1,0 +1,101 @@
+[
+  {
+    "op": "CSRGetDataWeighted",
+    "input_desc": [
+      {
+        "name": "indptr",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "int32",
+          "int64"
+        ]
+      },
+      {
+        "name": "indices",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "int32",
+          "int64"
+        ]
+      },
+      {
+        "name": "rows",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "int32",
+          "int64"
+        ]
+      },
+      {
+        "name": "cols",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "int32",
+          "int64"
+        ]
+      },
+      {
+        "name": "weights",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "float",
+          "float"
+        ]
+      },
+      {
+        "name": "data",
+        "param_type": "optional",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "int32",
+          "int64"
+        ]
+      }
+    ],
+    "output_desc": [
+      {
+        "name": "out",
+        "param_type": "required",
+        "format": [
+          "ND",
+          "ND"
+        ],
+        "type": [
+          "float",
+          "float"
+        ]
+      }
+    ],
+    "attr": [
+      {
+        "name": "filler",
+        "param_type": "optional",
+        "type": "float",
+        "default_value": -1.0
+      }
+    ]
+  }
+]

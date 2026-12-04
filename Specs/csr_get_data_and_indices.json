@@ -1,0 +1,18 @@
+[
+  {
+    "op": "CSRGetDataAndIndices",
+    "input_desc": [
+      {"name": "indptr",  "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "indices", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "rows",    "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "cols",    "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "data",    "param_type": "optional", "format": ["ND", "ND"], "type": ["int32", "int64"]}
+    ],
+    "output_desc": [
+      {"name": "out_rows",  "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "out_cols",  "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "out_data",  "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int64"]},
+      {"name": "out_count", "param_type": "required", "format": ["ND", "ND"], "type": ["int64", "int64"]}
+    ]
+  }
+]

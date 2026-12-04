@@ -41,6 +41,7 @@
 # Build directories
 [Bb]uild/
 [Bb]uild-*/
+build_out/
 cmake-build-*/
 
 # CMake generated files
