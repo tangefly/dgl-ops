@@ -1,15 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataAndIndices tiling data shared by host tiling and AscendC kernel.
- *
- * Mirror of DGL's CSRGetDataAndIndices(csr, rows, cols): for every input
- * (row, col) pair all matching entries in the CSR row are returned, in input
- * pair order and in stored-entry order inside a row.
- *
- * The operator is registered with static output shapes, so the three result
- * tensors have capacity nnz (the documented no-duplicate-pair contract makes
- * this a safe upper bound) and `out_count` reports the number of valid
- * elements.  Callers slice [0:out_count].
- * ------------------------------------------------------------------------- */
+// Tiling data shared by CSRGetDataAndIndices host tiling and kernel.
 #ifndef CSR_GET_DATA_AND_INDICES_TILING_H
 #define CSR_GET_DATA_AND_INDICES_TILING_H
 

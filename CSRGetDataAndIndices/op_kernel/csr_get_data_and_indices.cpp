@@ -1,28 +1,7 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataAndIndices AscendC kernel.
- *
- * For every input (row, col) pair all matching entries of the CSR row are
- * returned, in input pair order and in stored-entry order inside a row.
- *
- * Implementation (P1 + P2):
- *   - rows/cols are staged into UB in blocks of kMetaPairs; consecutive
- *     equal row ids form a run so a row segment is copied at most once.
- *   - degree <= kTile: one vector Compares per query over the UB-resident
- *     row; matches are enumerated from the packed mask.
- *   - larger rows: sortedness is detected in-kernel (verdict cached per row);
- *     sorted rows use lower_bound + upper_bound and emit [lo, hi) as bulk
- *     vector / DMA chunks, unsorted rows use a kTile-element linear scan.
- *
- * The kernel runs two phases separated by SyncAll:
- *   1. every core publishes its match count (one isolated 128 B counter per
- *      core in the workspace);
- *   2. after the barrier each core computes its output offset as the prefix
- *      sum of the lower cores' counts and emits its matches.
- *
- * Output order matches the DGL CPU implementation; writes are clamped to
- * nnz elements per output buffer (duplicate input pairs are undefined in
- * DGL and cannot exceed the documented capacity).
- * ------------------------------------------------------------------------- */
+// CSRGetDataAndIndices AscendC kernel.
+// Emit all matching (row, col, data) entries for each query pair in order.
+// Phase 1 counts matches and records one int64 token per pair.
+// Phase 2 computes output offsets; Phase 3 emits from the tokens.
 #include "kernel_operator.h"
 #include "csr_get_data_and_indices_tiling.h"
 #include "csr_lookup_common.h"
@@ -120,13 +99,13 @@ class CsrGetDataAndIndicesKernel {
         const int64_t pairBegin = t_.outLen * blockIdx / blockNum;
         const int64_t pairEnd = t_.outLen * (blockIdx + 1) / blockNum;
 
-        // ---- Phase 1: count matches and record one result token per pair ----
+        // ---- Phase 1: count matches and record one token per pair ----
         int64_t myCount = 0;
         cacheValid_ = false;
         splitValid_ = false;
         Phase1(pairBegin, pairEnd, &myCount);
 
-        // ---- Phase 2: exclusive prefix sum over the per-core counts ------
+        // ---- Phase 2: exclusive prefix sum over core counts ----
         int64_t offset = 0;
         int64_t total = 0;
         if (blockNum > 1) {
@@ -155,7 +134,7 @@ class CsrGetDataAndIndicesKernel {
                 countOutGm_[0]);
         }
 
-        // ---- Phase 3: emit this core's matches using the recorded tokens ---
+        // ---- Phase 3: emit matches from the recorded tokens ----
         PipeBarrier<PIPE_ALL>();
         slot_ = offset;
         stage_ = 0;
@@ -166,7 +145,7 @@ class CsrGetDataAndIndicesKernel {
     }
 
  private:
-    // ---- metadata / token staging ---------------------------------------
+    // ---- metadata / token staging ----
     __aicore__ inline void LoadMeta(int64_t base, uint32_t len) {
         bool usedMte2 = false;
         bool usedVector = false;
@@ -243,7 +222,7 @@ class CsrGetDataAndIndicesKernel {
         recordLocal_.SetValue(q, token);
     }
 
-    // ---- row segment caching --------------------------------------------
+    // ---- row segment caching ----
     __aicore__ inline bool EnsureRowCached(IdxT rowId, int64_t start, int64_t deg, bool needData) {
         if (cacheValid_ && cachedRow_ == rowId && cachedStart_ == start && cachedLen_ == deg &&
             (!needData || t_.hasData == 0 || cacheHasData_)) {
@@ -286,8 +265,7 @@ class CsrGetDataAndIndicesKernel {
         }
     }
 
-    // Sortedness check over the UB-resident row (verdict cached with the row);
-    // rows larger than the UB cache are streamed from GM.
+    // Check row sortedness and cache the verdict.
     __aicore__ inline bool RowIsSorted(IdxT rowId, int64_t start, int64_t deg) {
         if (deg > static_cast<int64_t>(rowCap_)) {
             if (streamValid_ && streamRow_ == rowId) {
@@ -315,7 +293,7 @@ class CsrGetDataAndIndicesKernel {
         return sorted;
     }
 
-    // ---- phase 1: count + record -----------------------------------------
+    // ---- phase 1: count + record ----
     __aicore__ inline void Phase1(int64_t pairBegin, int64_t pairEnd, int64_t* myCount) {
         for (int64_t blockStart = pairBegin; blockStart < pairEnd; blockStart += kMetaPairs) {
             const int64_t remaining = pairEnd - blockStart;
@@ -360,9 +338,7 @@ class CsrGetDataAndIndicesKernel {
             Phase1VectorRun(rowId, start, static_cast<uint32_t>(deg), localBegin, localEnd, count);
             return;
         }
-        // Large row: automatically check whether the UB-resident row is
-        // sorted; detection is only attempted for runs long enough to
-        // amortise it.
+        // Large rows: check sortedness only for long runs.
         constexpr uint32_t kMinDetectRun = (sizeof(IdxT) == sizeof(int32_t)) ? 2U : 64U;
         if (runLen >= kMinDetectRun && RowIsSorted(rowId, start, deg)) {
             const bool cacheable = deg <= static_cast<int64_t>(rowCap_);
@@ -384,7 +360,7 @@ class CsrGetDataAndIndicesKernel {
             }
             return;
         }
-        // Unsorted large row (or too short a run to check): linear scan.
+        // Unsorted large rows use linear scan.
         for (uint32_t q = localBegin; q < localEnd; ++q) {
             const IdxT colId = metaCols_.GetValue(q);
             int64_t first = -1;
@@ -482,7 +458,7 @@ class CsrGetDataAndIndicesKernel {
         }
     }
 
-    // ---- phase 2: emit from tokens ---------------------------------------
+    // ---- phase 2: emit from tokens ----
     __aicore__ inline void Phase2(int64_t pairBegin, int64_t pairEnd) {
         for (int64_t blockStart = pairBegin; blockStart < pairEnd; blockStart += kMetaPairs) {
             const int64_t remaining = pairEnd - blockStart;
@@ -605,7 +581,7 @@ class CsrGetDataAndIndicesKernel {
         }
     }
 
-    // ---- small-row vector masks / scan helpers ---------------------------
+    // ---- small-row vector masks / scan helpers ----
     __aicore__ inline int64_t CountScanMatchesAndFirst(IdxT colId, int64_t start, int64_t stop,
                                                        int64_t* firstPos) {
         constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
@@ -668,7 +644,7 @@ class CsrGetDataAndIndicesKernel {
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
     }
 
-    // Value written to out_data for a matched stored position.
+    // Value for a matched stored position.
     __aicore__ inline IdxT EntryValue(int64_t pos, int64_t rel) {
         if (t_.hasData != 0) {
             if (cacheValid_ && rel >= 0 && rel < cachedLen_) {
@@ -679,7 +655,7 @@ class CsrGetDataAndIndicesKernel {
         return static_cast<IdxT>(pos);
     }
 
-    // ---- emit -------------------------------------------------------------
+    // ---- emit ----
     __aicore__ inline void Append(IdxT rowId, IdxT colId, IdxT value) {
         if (slot_ >= t_.nnz) {
             return;
@@ -694,7 +670,7 @@ class CsrGetDataAndIndicesKernel {
         }
     }
 
-    // Emit `cnt` consecutive stored entries [pos, pos + cnt) for one pair.
+    // Emit stored entries [pos, pos + cnt) for one pair.
     __aicore__ inline void EmitRange(IdxT rowId, IdxT colId, int64_t pos, int64_t cnt) {
         int64_t remain = t_.nnz - slot_;
         if (remain <= 0) {
@@ -709,8 +685,7 @@ class CsrGetDataAndIndicesKernel {
             }
             return;
         }
-        // Bulk path: staging starts at an aligned offset so vector stores and
-        // the GM->UB copy are allowed.
+        // Bulk path requires aligned staging.
         if (stage_ != 0) {
             FlushStage();
         }

@@ -1,17 +1,6 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataWeighted AscendC kernel.
- *
- * Same tiled / run-grouped search as CSRGetData.  The matched entry position
- * j yields eid = data[j] (or j when `data` is absent), and the result is
- * weights[eid]; missing pairs get `filler`.
- *
- * P1 + P2:
- *   - rows/cols staged into UB in blocks, equal-row runs searched with the
- *     row segment resident in UB;
- *   - degree <= kTile: one vector compare per query;
- *   - larger rows: sortedness is detected in-kernel (verdict cached per row),
- *     sorted rows use lower_bound on UB or GM, unsorted rows a linear scan.
- * ------------------------------------------------------------------------- */
+// CSRGetDataWeighted AscendC kernel.
+// Same lookup as CSRGetData; returns weights[eid] for each match, or `filler`.
+// `eid` is data[position] when `data` is present, otherwise the stored position.
 #include "kernel_operator.h"
 #include "csr_get_data_weighted_tiling.h"
 #include "csr_lookup_common.h"
@@ -216,8 +205,7 @@ class CsrGetDataWeightedKernel {
         }
     }
 
-    // Copy the row segment into UB; also stage data (hasData) or weights
-    // (no data: eid is the stored position, so weights share the row range).
+    // Copy the row segment and data/weights into UB.
     __aicore__ inline bool EnsureRowCached(IdxT rowId, int64_t start, int64_t deg) {
         if (cacheValid_ && cachedRow_ == rowId && cachedStart_ == start && cachedLen_ == deg) {
             return true;
@@ -249,8 +237,7 @@ class CsrGetDataWeightedKernel {
         return true;
     }
 
-    // Sortedness check over the UB-resident row (verdict cached with the row);
-    // rows larger than the UB cache are streamed from GM.
+    // Check row sortedness and cache the verdict.
     __aicore__ inline bool RowIsSorted(IdxT rowId, int64_t start, int64_t deg) {
         if (deg > static_cast<int64_t>(rowCap_)) {
             if (streamValid_ && streamRow_ == rowId) {
@@ -300,8 +287,7 @@ class CsrGetDataWeightedKernel {
         constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
         constexpr uint32_t kScalarMaxDeg = 8U;
         if (deg <= static_cast<int64_t>(kScalarMaxDeg)) {
-            // Tiny rows: scalar sequential scan directly from GM, no DMA or
-            // vector compare per query.
+            // Tiny rows: scalar scan without DMA.
             EmitScalarSmallRow(localBegin, localEnd, start, static_cast<uint32_t>(deg));
             return;
         }
@@ -356,7 +342,7 @@ class CsrGetDataWeightedKernel {
         return weightsGm_.GetValue(static_cast<uint64_t>(eid));
     }
 
-    // Result for a match at absolute pos / relative position rel in the cache.
+    // Weight for a matched entry.
     __aicore__ inline float ResultAt(int64_t pos, uint32_t rel) {
         if (t_.hasData != 0) {
             return WeightOf(static_cast<int64_t>(dataLocal_.GetValue(rel)));
@@ -429,7 +415,7 @@ class CsrGetDataWeightedKernel {
         PushResult(t_.filler);
     }
 
-    // Scalar sequential scan for tiny rows (no DMA / vector compare).
+    // Scalar scan for tiny rows.
     __aicore__ inline void EmitScalarSmallRow(
         uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
         for (uint32_t q = localBegin; q < localEnd; ++q) {
@@ -451,8 +437,7 @@ class CsrGetDataWeightedKernel {
         }
     }
 
-    // Monotone lower bound over the UB-resident sorted row for a run whose
-    // query columns are non-decreasing.
+    // Monotone lower bound on a sorted UB row.
     __aicore__ inline void EmitMonotoneRunUb(
         uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
         uint32_t pos = 0;
@@ -501,7 +486,7 @@ class CsrGetDataWeightedKernel {
         }
     }
 
-    // Load one stream tile of indices and data/weights into UB.
+    // Load one stream tile into UB.
     __aicore__ inline void LoadStreamTile(int64_t start, int64_t tileBase, uint32_t tileLen) {
         const DataCopyExtParams copyParams{1, tileLen * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
         const DataCopyPadExtParams<IdxT> padParams{false, 0, 0, 0};
@@ -519,8 +504,7 @@ class CsrGetDataWeightedKernel {
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     }
 
-    // Stream a sorted row larger than the UB cache in streamCap_ tiles and
-    // answer a monotone query run with a monotone lower bound per tile.
+    // Stream a large sorted row tile by tile with monotone search.
     __aicore__ inline void EmitMonotoneStream(
         uint32_t localBegin, uint32_t localEnd, int64_t start, int64_t deg) {
         const uint32_t tileCap = streamCap_;
@@ -563,9 +547,7 @@ class CsrGetDataWeightedKernel {
         }
     }
 
-    // Prefetch up to kPrefetchSlots consecutive singleton runs into additive
-    // 32B-aligned slots: indptr first, then row/value segments, batch compare
-    // with one V_S, and extract all batch results before any fallback run.
+    // Batch-prefetch singleton runs into UB slots, compare, then extract results.
     __aicore__ inline void ProcessSingletonBatch(
         int64_t blockStart, uint32_t localBegin, uint32_t count) {
         constexpr uint32_t kScalarMaxDeg = 8U;

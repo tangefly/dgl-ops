@@ -1,20 +1,5 @@
-/* -------------------------------------------------------------------------
- * Shared CSR row-lookup helpers for CSRGetData / CSRGetDataWeighted /
- * CSRGetDataAndIndices.
- *
- * Design notes (P1/P2 of the optimisation plan):
- *   - A row segment is compared in tiles of LookupTraits<IdxT>::kTile
- *     elements (16 KB per tile instead of the old 512-element tiles).
- *   - No scalar tail clearing is performed.  The packed compare mask only
- *     guarantees bits for the compared elements; callers mask the last word
- *     against `len` so stale bits beyond the row segment are ignored.
- *   - int64 ids are compared by splitting the tile into low/high int32
- *     halves (AscendC has no int64 vector compare); int32 ids use the
- *     native Compares(EQ).
- *   - Sorted rows are searched with lower_bound / upper_bound, both on a
- *     UB-resident row (scalar probe, no GM traffic) and directly on GM for
- *     rows that do not fit in UB.
- * ------------------------------------------------------------------------- */
+// Shared CSR row lookup helpers for int32/int64 ids:
+// packed equality masks, sortedness checks, and binary search.
 #ifndef CSR_LOOKUP_COMMON_H
 #define CSR_LOOKUP_COMMON_H
 
@@ -26,15 +11,15 @@ using namespace AscendC;
 
 template <typename IdxT>
 struct LookupTraits {
-    // 16 KB per index tile.
+    // 16 KB index tile.
     static constexpr uint32_t kTile = (sizeof(IdxT) == sizeof(int32_t)) ? 4096U : 2048U;
     static constexpr uint32_t kMaskBytes = kTile / 8U;
 };
 
-// Number of 64-bit words covering the packed mask of `len` elements.
+// Mask size in 64-bit words.
 __aicore__ inline uint32_t MaskWordCount(uint32_t len) { return (len + 63U) >> 6; }
 
-// Keep only the mask bits that belong to positions < len inside the last word.
+// Clear bits past `len` in the last mask word.
 __aicore__ inline uint64_t MaskTailBits(uint64_t bits, uint32_t len, uint32_t word) {
     if (word + 1U != MaskWordCount(len)) {
         return bits;
@@ -43,9 +28,7 @@ __aicore__ inline uint64_t MaskTailBits(uint64_t bits, uint32_t len, uint32_t wo
     return (tail == 0U) ? bits : (bits & ((1ULL << tail) - 1ULL));
 }
 
-// Split an int64 row/tile of `count` elements into low/high int32 halves.
-// The split repeat count is sized from cmpCount=(count+63)&~63: Normal-mode
-// GatherMask consumes 256 B (32 int64 elements) per repeat.
+// Split int64 ids into low/high int32 halves.
 template <typename IdxT>
 __aicore__ inline void SplitInt64Halves(
     const LocalTensor<IdxT>& idx, const LocalTensor<int32_t>& low,
@@ -63,21 +46,19 @@ __aicore__ inline void SplitInt64Halves(
     }
 }
 
-// Build the packed "idx[i] == colId" mask for `count` elements (count <= kTile).
+// Build the packed equality mask for `count` elements.
 template <typename IdxT>
 __aicore__ inline void BuildEqMask(
     const LocalTensor<IdxT>& idx, IdxT colId, const LocalTensor<uint8_t>& mask,
     const LocalTensor<int32_t>& low, const LocalTensor<int32_t>& high,
     const LocalTensor<uint8_t>& lowMask, const LocalTensor<uint8_t>& highMask,
     uint32_t count) {
-    // Compare whole 256 B repeats; lanes past `count` are stale but the
-    // callers mask them out by position (CountMaskBits / FirstSetBit).
+    // Compare whole 256 B repeats; callers mask tail lanes.
     const uint32_t cmpCount = (count + 63U) & ~63U;
     if constexpr (sizeof(IdxT) == sizeof(int32_t)) {
         Compares(mask, idx, colId, CMPMODE::EQ, cmpCount);
     } else {
-        // The compare is done on int32 halves, so both halves of every int64
-        // lane are split out with the built-in GatherMask patterns.
+        // Split int64 ids, compare both halves, and combine masks.
         SplitInt64Halves<IdxT>(idx, low, high, count);
 
         const uint64_t bits = static_cast<uint64_t>(colId);
@@ -94,7 +75,7 @@ __aicore__ inline void BuildEqMask(
     }
 }
 
-// First set bit of the packed EQ mask over `len` elements; `len` if none.
+// First set bit in the mask; returns `len` if none.
 __aicore__ inline uint32_t FirstSetBit(const LocalTensor<uint64_t>& words, uint32_t len) {
     const uint32_t wordCount = MaskWordCount(len);
     for (uint32_t w = 0; w < wordCount; ++w) {
@@ -106,7 +87,7 @@ __aicore__ inline uint32_t FirstSetBit(const LocalTensor<uint64_t>& words, uint3
     return len;
 }
 
-// Number of set bits of the packed EQ mask over `len` elements.
+// Number of set bits in the mask up to `len`.
 __aicore__ inline uint32_t CountMaskBits(const LocalTensor<uint64_t>& words, uint32_t len) {
     const uint32_t wordCount = MaskWordCount(len);
     uint32_t total = 0;
@@ -116,7 +97,7 @@ __aicore__ inline uint32_t CountMaskBits(const LocalTensor<uint64_t>& words, uin
     return total;
 }
 
-// Number of set bits plus the first set position (`len` when none).
+// Count set bits and record the first set position.
 __aicore__ inline uint32_t CountMaskBitsAndFirst(
     const LocalTensor<uint64_t>& words, uint32_t len, uint32_t* first) {
     const uint32_t wordCount = MaskWordCount(len);
@@ -135,11 +116,7 @@ __aicore__ inline uint32_t CountMaskBitsAndFirst(
     return total;
 }
 
-// Check pairs (row[base + i], row[base + i + 1]) for i in [0, pairs) inside a
-// UB row buffer.  `base` must be 32 B aligned.  int32 ids use a vectorised
-// adjacent difference; `off` / `work` are int32 scratch of at least 2048
-// elements and `mask` is the packed compare mask (kMaskBytes bytes).
-// int64 ids fall back to a scalar adjacent compare (no int64 vector ops).
+// Check adjacent pairs in a UB row; returns false if not non-decreasing.
 template <typename IdxT>
 __aicore__ inline bool CheckSortedRange(
     const LocalTensor<IdxT>& row, uint32_t base, uint32_t pairs,
@@ -151,14 +128,13 @@ __aicore__ inline bool CheckSortedRange(
         for (uint32_t done = 0; done < pairs; done += kChunk) {
             const uint32_t cnt = ((pairs - done) < kChunk) ? (pairs - done) : kChunk;
             const uint32_t at = base + done;
-            // work[i] = row[at + 1 + i] - row[at + i].  Gather offsets are in
-            // bytes, so build (at + 1 + i) * sizeof(IdxT).
+            // Gather byte offsets for row[at + 1 + i].
             CreateVecIndex(off, 0, cnt);
             Muls(off, off, static_cast<int32_t>(sizeof(IdxT)), cnt);
             Adds(off, off, static_cast<int32_t>((at + 1U) * sizeof(IdxT)), cnt);
             Gather(work, row, off.template ReinterpretCast<uint32_t>(), 0, cnt);
             Sub(work, work, row[at], cnt);
-            // bad lanes (diff < 0) map to -1, all others to 0.
+            // Map negative differences to -1 and others to 0.
             Maxs(work, work, -1, cnt);
             Mins(work, work, 0, cnt);
             Compares(mask, work, -1, CMPMODE::EQ, cnt);
@@ -179,7 +155,7 @@ __aicore__ inline bool CheckSortedRange(
     }
 }
 
-// Non-decreasing check over a UB-resident row [0, deg).
+// Check a UB row for non-decreasing order.
 template <typename IdxT>
 __aicore__ inline bool CheckRowSorted(
     const LocalTensor<IdxT>& row, uint32_t deg,
@@ -191,9 +167,7 @@ __aicore__ inline bool CheckRowSorted(
     return CheckSortedRange<IdxT>(row, 0, deg - 1U, off, work, mask);
 }
 
-// Non-decreasing check over a GM row segment, streamed in kTile tiles.
-// `tile` is a UB tile buffer of kTile elements; the caller must ensure the
-// row does not already live in `tile` (this overwrites it).
+// Check a GM row in kTile chunks.
 template <typename IdxT>
 __aicore__ inline bool CheckRowSortedGm(
     const GlobalTensor<IdxT>& g, const LocalTensor<IdxT>& tile,
@@ -226,8 +200,7 @@ __aicore__ inline bool CheckRowSortedGm(
     return true;
 }
 
-// lower_bound on a UB-resident sorted row: first pos in [start, stop) with
-// row[pos] >= col (stop exclusive).  Returns stop when all elements are < col.
+// First position in [start, stop) with row[pos] >= col.
 template <typename IdxT>
 __aicore__ inline uint32_t LowerBoundUb(
     const LocalTensor<IdxT>& row, uint32_t start, uint32_t stop, IdxT col) {
@@ -242,7 +215,7 @@ __aicore__ inline uint32_t LowerBoundUb(
     return start;
 }
 
-// upper_bound on a UB-resident sorted row: first pos with row[pos] > col.
+// First position in [start, stop) with row[pos] > col.
 template <typename IdxT>
 __aicore__ inline uint32_t UpperBoundUb(
     const LocalTensor<IdxT>& row, uint32_t start, uint32_t stop, IdxT col) {
@@ -257,7 +230,7 @@ __aicore__ inline uint32_t UpperBoundUb(
     return start;
 }
 
-// lower_bound directly on GM (row is too large to keep in UB).
+// First position on GM with g[pos] >= col.
 template <typename IdxT>
 __aicore__ inline int64_t LowerBoundGm(
     const GlobalTensor<IdxT>& g, int64_t start, int64_t stop, IdxT col) {

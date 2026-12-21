@@ -1,11 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataWeighted tiling data shared by host tiling and AscendC kernel.
- *
- * Mirror of DGL's weighted CSRGetData overload:
- *   out[i] = weights[eid] if (rows[i], cols[i]) exists in csr
- *          = filler       otherwise
- * eid is data[j] when the optional `data` tensor is present, otherwise j.
- * ------------------------------------------------------------------------- */
+// Tiling data shared by CSRGetDataWeighted host tiling and kernel.
 #ifndef CSR_GET_DATA_WEIGHTED_TILING_H
 #define CSR_GET_DATA_WEIGHTED_TILING_H
 

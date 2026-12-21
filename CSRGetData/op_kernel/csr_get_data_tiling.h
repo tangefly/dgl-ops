@@ -1,12 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetData tiling data shared by host tiling and AscendC kernel.
- *
- * Mirror of DGL's CSRGetData(csr, rows, cols):
- *   out[i] = data[eid] if (rows[i], cols[i]) exists in csr
- *          = filler    otherwise
- * When the optional `data` tensor is absent, the stored entry position (eid)
- * is returned instead of data[eid] (CSRHasData() == false).
- * ------------------------------------------------------------------------- */
+// Tiling data shared by CSRGetData host tiling and kernel.
 #ifndef CSR_GET_DATA_TILING_H
 #define CSR_GET_DATA_TILING_H
 

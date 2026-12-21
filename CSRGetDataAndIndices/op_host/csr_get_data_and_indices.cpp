@@ -1,19 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataAndIndices host side: op definition, InferShape/InferDataType and
- * tiling.
- *
- * DGL reference:
- *   include/dgl/aten/csr.h
- *   std::vector<runtime::NDArray> CSRGetDataAndIndices(
- *       CSRMatrix, NDArray rows, NDArray cols)
- *
- * Registered-op I/O (see README.md):
- *   required inputs : indptr, indices, rows, cols
- *   optional input  : data (when absent, the stored position is used)
- *   outputs         : out_rows / out_cols / out_data, shape [nnz]
- *                     out_count, shape [1] -> number of valid elements
- * The caller slices [0:out_count] to obtain the DGL result.
- * ------------------------------------------------------------------------- */
+// Host side of CSRGetDataAndIndices: op definition, shape/dtype inference, and tiling.
 #include "../op_kernel/csr_get_data_and_indices_tiling.h"
 
 #include <algorithm>
@@ -33,8 +18,7 @@ constexpr size_t kInData = 4;
 constexpr uint32_t kIdTypeInt32 = 0;
 constexpr uint32_t kIdTypeInt64 = 1;
 
-// Workspace layout: one isolated 128B line per core for the match counters,
-// followed by one int64 phase-1 result token per input pair.
+// Workspace: per-core counters followed by one int64 token per pair.
 constexpr uint64_t kCountStrideBytes = 128;
 constexpr uint64_t kRecordTokenBytes = 8;
 
@@ -153,7 +137,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
     tiling->reserved = 0;
     context->SetBlockDim(tiling->blockNum);
     if (tiling->blockNum > 1) {
-        // Cross-core SyncAll requires all cores to be resident (batch schedule).
+        // Keep all cores resident for SyncAll.
         context->SetScheduleMode(1);
     }
 

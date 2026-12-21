@@ -1,23 +1,6 @@
-/* -------------------------------------------------------------------------
- * CSRGetData AscendC kernel.
- *
- * For every (rows[i], cols[i]) pair the row segment
- * indices[indptr[row] : indptr[row + 1]) is searched for the first stored
- * entry equal to the queried column.  The result is data[entry] (or the
- * stored entry position when `data` is absent); missing pairs get `filler`.
- *
- * Implementation (P1 + P2):
- *   - rows/cols are staged into UB in blocks of kMetaPairs; consecutive
- *     equal row ids are grouped into runs so the row segment is copied to
- *     UB at most once per run.
- *   - degree <= kTile: one vector Compares per query over the UB-resident
- *     row, first set bit taken from the packed mask.
- *   - larger rows: sortedness is detected in-kernel (vectorised adjacent-diff
- *     check, verdict cached per row/run); sorted rows use lower_bound on the
- *     UB copy or on GM, unsorted rows use a kTile-element linear scan.
- *
- * rows/cols broadcasting is supported through rowStride/colStride.
- * ------------------------------------------------------------------------- */
+// CSRGetData AscendC kernel.
+// Find the first stored entry matching each (row, col) pair.
+// Missing pairs return `filler`; broadcasting uses rowStride/colStride.
 #include "kernel_operator.h"
 #include "csr_get_data_tiling.h"
 #include "csr_lookup_common.h"
@@ -35,7 +18,7 @@ constexpr uint32_t kSlotBytes = 32;            // 32 B stride for indptr/weight 
 
 template <typename IdxT>
 struct UbCaps {
-    // Bytes reserved for the cached row / data / weight segments.
+    // UB sizes for the cached row and data/weight segments.
     static constexpr uint32_t kRowBytes = 64U * 1024U;
     static constexpr uint32_t kDataBytes = (sizeof(IdxT) == sizeof(int32_t)) ? 64U * 1024U : 32U * 1024U;
 };
@@ -71,7 +54,7 @@ class CsrGetDataKernel {
             pipe_.InitBuffer(lowMaskBuf_, LookupTraits<IdxT>::kMaskBytes);
             pipe_.InitBuffer(highMaskBuf_, LookupTraits<IdxT>::kMaskBytes);
         } else {
-            // Scratch for the vectorised sorted-row check.
+            // Scratch for int32 sortedness checks.
             pipe_.InitBuffer(detOffBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
             pipe_.InitBuffer(detWorkBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
         }
@@ -159,7 +142,7 @@ class CsrGetDataKernel {
     }
 
  private:
-    // ---- metadata staging ------------------------------------------------
+    // ---- metadata staging ----
     __aicore__ inline void LoadMeta(int64_t base, uint32_t len) {
         bool usedMte2 = false;
         bool usedVector = false;
@@ -201,9 +184,8 @@ class CsrGetDataKernel {
         }
     }
 
-    // ---- row segment caching --------------------------------------------
-    // Copies [start, start + deg) of indices (and data / weights when needed)
-    // into UB.  Returns false when the segment does not fit.
+    // ---- row segment caching ----
+    // Copy row[start, start + deg) and data/weights into UB.
     __aicore__ inline bool EnsureRowCached(IdxT rowId, int64_t start, int64_t deg) {
         if (cacheValid_ && cachedRow_ == rowId && cachedStart_ == start && cachedLen_ == deg) {
             return true;
@@ -231,13 +213,10 @@ class CsrGetDataKernel {
         return true;
     }
 
-    // Sortedness of a large row, used to pick lower_bound over linear scan.
-    // Rows that fit in UB use the cached copy and cache the verdict with it;
-    // larger rows are checked tile by tile in GM.
+    // Check if a large row is sorted and cache the verdict.
     __aicore__ inline bool RowIsSorted(IdxT rowId, int64_t start, int64_t deg) {
         if (deg > static_cast<int64_t>(rowCap_)) {
-            // One-entry memo: a run split over metadata blocks checks the
-            // same row once instead of once per block.
+            // Reuse the last row check across metadata blocks.
             if (streamValid_ && streamRow_ == rowId) {
                 return streamSorted_ > 0;
             }
@@ -262,7 +241,7 @@ class CsrGetDataKernel {
         return sorted;
     }
 
-    // ---- run processing ---------------------------------------------------
+    // ---- run processing ----
     __aicore__ inline void ProcessRun(
         IdxT rowId, int64_t pairBegin, int64_t pairEnd, uint32_t localBegin, uint32_t localEnd) {
         (void)pairBegin;
@@ -286,8 +265,7 @@ class CsrGetDataKernel {
         constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
         constexpr uint32_t kScalarMaxDeg = 8U;
         if (deg <= static_cast<int64_t>(kScalarMaxDeg)) {
-            // Tiny rows: scalar sequential scan directly from GM, no DMA or
-            // vector compare per query.
+            // Tiny rows: scalar scan without DMA.
             EmitScalarSmallRow(localBegin, localEnd, start, static_cast<uint32_t>(deg));
             return;
         }
@@ -311,7 +289,7 @@ class CsrGetDataKernel {
             return;
         }
         if (ubRow) {
-            // One vector compare per query over the UB-resident row.
+            // Vector compare per query on the cached row.
             for (uint32_t q = localBegin; q < localEnd; ++q) {
                 EmitFirstMatchUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
             }
@@ -331,13 +309,13 @@ class CsrGetDataKernel {
             }
             return;
         }
-        // Unsorted large row (or too short a run to check): linear scan.
+        // Unsorted large rows use linear scan.
         for (uint32_t q = localBegin; q < localEnd; ++q) {
             EmitLinearScan(metaCols_.GetValue(q), start, stop);
         }
     }
 
-    // ---- emit paths -------------------------------------------------------
+    // ---- emit paths ----
     __aicore__ inline void EmitFirstMatchUb(IdxT colId, int64_t start, uint32_t deg) {
         BuildEqMask<IdxT>(rowLocal_, colId, maskLocal_, lowLocal_, highLocal_,
                           lowMaskLocal_, highMaskLocal_, deg);
@@ -400,7 +378,7 @@ class CsrGetDataKernel {
         PushResult(static_cast<IdxT>(t_.filler));
     }
 
-    // Scalar sequential scan for tiny rows (no DMA / vector compare).
+    // Scalar scan for tiny rows.
     __aicore__ inline void EmitScalarSmallRow(
         uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
         for (uint32_t q = localBegin; q < localEnd; ++q) {
@@ -418,8 +396,7 @@ class CsrGetDataKernel {
         }
     }
 
-    // Monotone lower bound over the UB-resident sorted row for a run whose
-    // query columns are non-decreasing.
+    // Monotone lower bound on a sorted UB row.
     __aicore__ inline void EmitMonotoneRunUb(
         uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
         uint32_t pos = 0;
@@ -434,7 +411,7 @@ class CsrGetDataKernel {
         }
     }
 
-    // Load one stream tile of indices (and data when present) into UB.
+    // Load one stream tile into UB.
     __aicore__ inline void LoadStreamTile(int64_t start, int64_t tileBase, uint32_t tileLen) {
         const DataCopyExtParams copyParams{1, tileLen * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
         const DataCopyPadExtParams<IdxT> padParams{false, 0, 0, 0};
@@ -448,8 +425,7 @@ class CsrGetDataKernel {
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     }
 
-    // Stream a sorted row larger than the UB cache in streamCap_ tiles and
-    // answer a monotone query run with a monotone lower bound per tile.
+    // Stream a large sorted row tile by tile with monotone search.
     __aicore__ inline void EmitMonotoneStream(
         uint32_t localBegin, uint32_t localEnd, int64_t start, int64_t deg) {
         const uint32_t tileCap = streamCap_;
@@ -492,9 +468,7 @@ class CsrGetDataKernel {
         }
     }
 
-    // Prefetch up to kPrefetchSlots consecutive singleton runs into additive
-    // 32B-aligned slots: indptr first, then row/value segments, batch compare
-    // with one V_S, and extract all batch results before any fallback run.
+    // Batch-prefetch singleton runs into UB slots, compare, then extract results.
     __aicore__ inline void ProcessSingletonBatch(
         int64_t blockStart, uint32_t localBegin, uint32_t count) {
         constexpr uint32_t kScalarMaxDeg = 8U;
@@ -615,7 +589,7 @@ class CsrGetDataKernel {
         }
     }
 
-    // Value of a matched entry.  `rel` is the position inside the cached row.
+    // Value for a matched entry.
     __aicore__ inline IdxT LookupValue(int64_t pos, uint32_t rel) {
         if (t_.hasData != 0) {
             return dataLocal_.GetValue(rel);
@@ -623,7 +597,7 @@ class CsrGetDataKernel {
         return static_cast<IdxT>(pos);
     }
 
-    // ---- output staging ---------------------------------------------------
+    // ---- output staging ----
     __aicore__ inline void PushResult(IdxT value) {
         outLocal_.SetValue(outStage_, value);
         ++outStage_;
@@ -633,8 +607,7 @@ class CsrGetDataKernel {
     }
 
     __aicore__ inline void EmitFiller(uint32_t count) {
-        // Scalar stores keep the staging offsets arbitrary (vector stores need
-        // 32 B alignment); runs of filler are rare and small in practice.
+        // Scalar staging stores can start at any offset.
         const IdxT filler = static_cast<IdxT>(t_.filler);
         for (uint32_t i = 0; i < count; ++i) {
             PushResult(filler);

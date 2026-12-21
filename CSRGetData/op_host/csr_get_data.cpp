@@ -1,16 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetData host side: op definition, InferShape/InferDataType and tiling.
- *
- * DGL reference:
- *   include/dgl/aten/csr.h
- *   runtime::NDArray CSRGetData(CSRMatrix, NDArray rows, NDArray cols)
- *
- * Registered-op I/O (see README.md):
- *   required inputs : indptr, indices, rows, cols
- *   optional input  : data        (when absent, the stored position is used)
- *   attr            : filler (int, default -1)
- *   output          : out, shape [max(rows_len, cols_len)]
- * ------------------------------------------------------------------------- */
+// Host side of CSRGetData: op definition, shape/dtype inference, and tiling.
 #include "../op_kernel/csr_get_data_tiling.h"
 
 #include <algorithm>

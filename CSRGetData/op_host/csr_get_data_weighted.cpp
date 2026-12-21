@@ -1,18 +1,4 @@
-/* -------------------------------------------------------------------------
- * CSRGetDataWeighted host side: op definition, InferShape/InferDataType and
- * tiling.
- *
- * DGL reference:
- *   template <typename DType>
- *   runtime::NDArray CSRGetData(CSRMatrix, NDArray rows, NDArray cols,
- *                               NDArray weights, DType filler)
- *
- * Registered-op I/O (see README.md):
- *   required inputs : indptr, indices, rows, cols, weights (float32)
- *   optional input  : data        (when absent, the stored position is used)
- *   attr            : filler (float, default -1.0)
- *   output          : out (float32), shape [max(rows_len, cols_len)]
- * ------------------------------------------------------------------------- */
+// Host side of CSRGetDataWeighted: op definition, shape/dtype inference, and tiling.
 #include "../op_kernel/csr_get_data_weighted_tiling.h"
 
 #include <algorithm>
