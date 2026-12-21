@@ -23,6 +23,10 @@ namespace {
 
 constexpr uint32_t kMetaPairs = 1024;
 constexpr uint32_t kOutChunk = 2048;
+constexpr uint32_t kPrefetchSlots = 4;         // singleton runs prefetched per batch
+constexpr uint32_t kPrefetchSlotElems = 256;   // max row elements per prefetch slot
+constexpr uint32_t kSlotBytes = 32;            // 32 B stride for indptr/weight slots
+constexpr uint32_t kWeightGroup = 16;          // weight-gather group size
 
 template <typename IdxT>
 struct WeightedUbCaps {
@@ -69,6 +73,9 @@ class CsrGetDataWeightedKernel {
             pipe_.InitBuffer(detWorkBuf_, LookupTraits<IdxT>::kTile * sizeof(int32_t));
         }
         pipe_.InitBuffer(outBuf_, kOutChunk * sizeof(float));
+        constexpr uint32_t kPrefetchSlotBytes = kPrefetchSlotElems * sizeof(IdxT);
+        constexpr uint32_t kPrefetchBytes = kPrefetchSlots * (kSlotBytes + 2U * kPrefetchSlotBytes);
+        pipe_.InitBuffer(prefetchBuf_, kPrefetchBytes + kWeightGroup * kSlotBytes);
 
         metaRows_ = metaRowsBuf_.Get<IdxT>();
         metaCols_ = metaColsBuf_.Get<IdxT>();
@@ -89,6 +96,28 @@ class CsrGetDataWeightedKernel {
             detWork_ = detWorkBuf_.Get<int32_t>();
         }
         outLocal_ = outBuf_.Get<float>();
+        constexpr uint32_t kIndptrBytes = kPrefetchSlots * kSlotBytes;
+        constexpr uint32_t kRowBase = kIndptrBytes;
+        constexpr uint32_t kValueBase = kRowBase + kPrefetchSlots * kPrefetchSlotBytes;
+        constexpr uint32_t kWeightBase = kPrefetchSlots * (kSlotBytes + 2U * kPrefetchSlotBytes);
+        for (uint32_t s = 0; s < kPrefetchSlots; ++s) {
+            prefetchIndptr_[s] =
+                prefetchBuf_.GetWithOffset<IdxT>(kSlotBytes / sizeof(IdxT), s * kSlotBytes);
+            prefetchRow_[s] =
+                prefetchBuf_.GetWithOffset<IdxT>(kPrefetchSlotElems, kRowBase + s * kPrefetchSlotBytes);
+            if (t.hasData != 0) {
+                prefetchValue_[s] =
+                    prefetchBuf_.GetWithOffset<IdxT>(kPrefetchSlotElems, kValueBase + s * kPrefetchSlotBytes);
+            } else {
+                prefetchWeightValue_[s] = prefetchBuf_.GetWithOffset<float>(
+                    kPrefetchSlotElems * sizeof(IdxT) / sizeof(float),
+                    kValueBase + s * kPrefetchSlotBytes);
+            }
+        }
+        for (uint32_t s = 0; s < kWeightGroup; ++s) {
+            prefetchWeightSlot_[s] =
+                prefetchBuf_.GetWithOffset<float>(kSlotBytes / sizeof(float), kWeightBase + s * kSlotBytes);
+        }
 
         rowCap_ = WeightedUbCaps<IdxT>::kRowBytes / sizeof(IdxT);
         if (t.hasData == 0) {
@@ -97,6 +126,8 @@ class CsrGetDataWeightedKernel {
                 rowCap_ = weightCap;
             }
         }
+        dataCap_ = (t.hasData != 0) ? (WeightedUbCaps<IdxT>::kDataBytes / sizeof(IdxT)) : rowCap_;
+        streamCap_ = (t.hasData != 0 && dataCap_ < rowCap_) ? dataCap_ : rowCap_;
     }
 
     __aicore__ inline void Process() {
@@ -120,6 +151,21 @@ class CsrGetDataWeightedKernel {
                 uint32_t j = i + 1;
                 while (j < blockLen && metaRows_.GetValue(j) == rowId) {
                     ++j;
+                }
+                if (j == i + 1) {
+                    uint32_t b = 1;
+                    while (b < kPrefetchSlots && i + b < blockLen) {
+                        const IdxT nextRow = metaRows_.GetValue(i + b);
+                        if (i + b + 1 < blockLen && metaRows_.GetValue(i + b + 1) == nextRow) {
+                            break;
+                        }
+                        ++b;
+                    }
+                    if (b >= 2) {
+                        ProcessSingletonBatch(blockStart, i, b);
+                        i += b;
+                        continue;
+                    }
                 }
                 ProcessRun(rowId, blockStart + i, blockStart + j, i, j);
                 i = j;
@@ -252,22 +298,45 @@ class CsrGetDataWeightedKernel {
         }
 
         constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
-        if (deg <= static_cast<int64_t>(kTile)) {
+        constexpr uint32_t kScalarMaxDeg = 8U;
+        if (deg <= static_cast<int64_t>(kScalarMaxDeg)) {
+            // Tiny rows: scalar sequential scan directly from GM, no DMA or
+            // vector compare per query.
+            EmitScalarSmallRow(localBegin, localEnd, start, static_cast<uint32_t>(deg));
+            return;
+        }
+        const bool ubRow = deg <= static_cast<int64_t>(kTile);
+        if (ubRow) {
             EnsureRowCached(rowId, start, deg);
+        }
+        constexpr uint32_t kSmallSortedRunMin = (sizeof(IdxT) == sizeof(int32_t)) ? 16U : 64U;
+        constexpr uint32_t kMinDetectRun = (sizeof(IdxT) == sizeof(int32_t)) ? 2U : 64U;
+        const uint32_t detectRunMin = ubRow ? kSmallSortedRunMin : kMinDetectRun;
+        bool monotoneQueries = false;
+        bool sorted = false;
+        if (runLen >= detectRunMin) {
+            monotoneQueries = IsMonotoneQueryRun(metaCols_, localBegin, localEnd);
+            if (!ubRow || monotoneQueries) {
+                sorted = RowIsSorted(rowId, start, deg);
+            }
+        }
+        if (sorted && deg <= static_cast<int64_t>(rowCap_) && monotoneQueries) {
+            EmitMonotoneRunUb(localBegin, localEnd, start, static_cast<uint32_t>(deg));
+            return;
+        }
+        if (ubRow) {
             for (uint32_t q = localBegin; q < localEnd; ++q) {
                 EmitFirstMatchUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
             }
             return;
         }
-        // Large row: automatically check whether the UB-resident row is
-        // sorted; detection is only attempted for runs long enough to
-        // amortise it.
-        constexpr uint32_t kMinDetectRun = (sizeof(IdxT) == sizeof(int32_t)) ? 2U : 64U;
-        if (runLen >= kMinDetectRun && RowIsSorted(rowId, start, deg)) {
+        if (sorted) {
             if (deg <= static_cast<int64_t>(rowCap_)) {
                 for (uint32_t q = localBegin; q < localEnd; ++q) {
                     EmitLowerBoundUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
                 }
+            } else if (monotoneQueries) {
+                EmitMonotoneStream(localBegin, localEnd, start, deg);
             } else {
                 for (uint32_t q = localBegin; q < localEnd; ++q) {
                     EmitLowerBoundGm(metaCols_.GetValue(q), start, stop);
@@ -360,6 +429,268 @@ class CsrGetDataWeightedKernel {
         PushResult(t_.filler);
     }
 
+    // Scalar sequential scan for tiny rows (no DMA / vector compare).
+    __aicore__ inline void EmitScalarSmallRow(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            float result = t_.filler;
+            for (uint32_t j = 0; j < deg; ++j) {
+                const int64_t pos = start + static_cast<int64_t>(j);
+                if (indicesGm_.GetValue(static_cast<uint64_t>(pos)) == col) {
+                    if (t_.hasData != 0) {
+                        result = WeightOf(static_cast<int64_t>(
+                            dataGm_.GetValue(static_cast<uint64_t>(pos))));
+                    } else {
+                        result = weightsGm_.GetValue(static_cast<uint64_t>(pos));
+                    }
+                    break;
+                }
+            }
+            PushResult(result);
+        }
+    }
+
+    // Monotone lower bound over the UB-resident sorted row for a run whose
+    // query columns are non-decreasing.
+    __aicore__ inline void EmitMonotoneRunUb(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
+        uint32_t pos = 0;
+        if (t_.hasData != 0) {
+            for (uint32_t q0 = localBegin; q0 < localEnd; q0 += kWeightGroup) {
+                const uint32_t q1 = (q0 + kWeightGroup < localEnd) ? (q0 + kWeightGroup) : localEnd;
+                float values[kWeightGroup];
+                bool hit[kWeightGroup];
+                bool anyCopy = false;
+                uint32_t s = 0;
+                for (uint32_t q = q0; q < q1; ++q, ++s) {
+                    const IdxT col = metaCols_.GetValue(q);
+                    pos = LowerBoundUbFrom(rowLocal_, pos, deg, col);
+                    values[s] = t_.filler;
+                    hit[s] = false;
+                    if (pos < deg && rowLocal_.GetValue(pos) == col) {
+                        const int64_t eid = static_cast<int64_t>(dataLocal_.GetValue(pos));
+                        if (eid >= 0 && eid < t_.nnz) {
+                            DataCopyPad(prefetchWeightSlot_[s], weightsGm_[static_cast<uint64_t>(eid)],
+                                        DataCopyExtParams{1, 4U, 0, 0, 0},
+                                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+                            hit[s] = true;
+                            anyCopy = true;
+                        }
+                    }
+                }
+                if (anyCopy) {
+                    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+                }
+                s = 0;
+                for (uint32_t q = q0; q < q1; ++q, ++s) {
+                    PushResult(hit[s] ? prefetchWeightSlot_[s].GetValue(0) : values[s]);
+                }
+            }
+            return;
+        }
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            pos = LowerBoundUbFrom(rowLocal_, pos, deg, col);
+            float result = t_.filler;
+            if (pos < deg && rowLocal_.GetValue(pos) == col) {
+                result = ResultAt(start + pos, pos);
+            }
+            PushResult(result);
+        }
+    }
+
+    // Load one stream tile of indices and data/weights into UB.
+    __aicore__ inline void LoadStreamTile(int64_t start, int64_t tileBase, uint32_t tileLen) {
+        const DataCopyExtParams copyParams{1, tileLen * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+        const DataCopyPadExtParams<IdxT> padParams{false, 0, 0, 0};
+        DataCopyPad(rowLocal_, indicesGm_[static_cast<uint64_t>(start + tileBase)], copyParams,
+                    padParams);
+        if (t_.hasData != 0) {
+            DataCopyPad(dataLocal_, dataGm_[static_cast<uint64_t>(start + tileBase)], copyParams,
+                        padParams);
+        } else {
+            const DataCopyExtParams wParams{1, tileLen * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+            DataCopyPad(weightsLocal_, weightsGm_[static_cast<uint64_t>(start + tileBase)], wParams,
+                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
+    // Stream a sorted row larger than the UB cache in streamCap_ tiles and
+    // answer a monotone query run with a monotone lower bound per tile.
+    __aicore__ inline void EmitMonotoneStream(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, int64_t deg) {
+        const uint32_t tileCap = streamCap_;
+        cacheValid_ = false;
+        cachedSorted_ = 0;
+        int64_t tileBase = 0;
+        uint32_t tileLen = 0;
+        uint32_t pos = 0;
+        bool loaded = false;
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            bool have = false;
+            for (;;) {
+                if (!loaded) {
+                    if (tileBase >= deg) {
+                        break;
+                    }
+                    const int64_t remaining = deg - tileBase;
+                    tileLen = static_cast<uint32_t>(
+                        remaining < static_cast<int64_t>(tileCap) ? remaining : tileCap);
+                    LoadStreamTile(start, tileBase, tileLen);
+                    loaded = true;
+                    pos = 0;
+                }
+                const uint32_t lb = LowerBoundUbFrom(rowLocal_, pos, tileLen, col);
+                if (lb < tileLen) {
+                    pos = lb;
+                    have = true;
+                    break;
+                }
+                tileBase += static_cast<int64_t>(tileLen);
+                loaded = false;
+                pos = 0;
+            }
+            float result = t_.filler;
+            if (have && rowLocal_.GetValue(pos) == col) {
+                result = ResultAt(start + tileBase + static_cast<int64_t>(pos), pos);
+            }
+            PushResult(result);
+        }
+    }
+
+    // Prefetch up to kPrefetchSlots consecutive singleton runs into additive
+    // 32B-aligned slots: indptr first, then row/value segments, batch compare
+    // with one V_S, and extract all batch results before any fallback run.
+    __aicore__ inline void ProcessSingletonBatch(
+        int64_t blockStart, uint32_t localBegin, uint32_t count) {
+        constexpr uint32_t kScalarMaxDeg = 8U;
+        IdxT rowIds[kPrefetchSlots];
+        int64_t starts[kPrefetchSlots];
+        int64_t stops[kPrefetchSlots];
+        uint32_t degs[kPrefetchSlots];
+        bool validRow[kPrefetchSlots];
+        bool prefetched[kPrefetchSlots];
+        bool fallback[kPrefetchSlots];
+        float results[kPrefetchSlots];
+
+        for (uint32_t s = 0; s < count; ++s) {
+            const IdxT rowId = metaRows_.GetValue(localBegin + s);
+            rowIds[s] = rowId;
+            starts[s] = 0;
+            stops[s] = 0;
+            degs[s] = 0;
+            validRow[s] = (rowId >= 0 && static_cast<int64_t>(rowId) < t_.numRows);
+            prefetched[s] = false;
+            fallback[s] = false;
+            results[s] = t_.filler;
+            if (validRow[s]) {
+                const DataCopyExtParams indptrParams{
+                    1, 2U * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+                DataCopyPad(prefetchIndptr_[s], indptrGm_[static_cast<uint64_t>(rowId)], indptrParams,
+                            DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+            }
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+
+        bool anyRowCopy = false;
+        for (uint32_t s = 0; s < count; ++s) {
+            if (!validRow[s]) {
+                continue;
+            }
+            starts[s] = static_cast<int64_t>(prefetchIndptr_[s].GetValue(0));
+            stops[s] = static_cast<int64_t>(prefetchIndptr_[s].GetValue(1));
+            ClampRange(t_.nnz, &starts[s], &stops[s]);
+            const int64_t deg = stops[s] - starts[s];
+            if (deg <= 0) {
+                continue;
+            }
+            if (deg <= static_cast<int64_t>(kPrefetchSlotElems)) {
+                degs[s] = static_cast<uint32_t>(deg);
+                prefetched[s] = true;
+                const DataCopyExtParams rowParams{
+                    1, degs[s] * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+                DataCopyPad(prefetchRow_[s], indicesGm_[static_cast<uint64_t>(starts[s])], rowParams,
+                            DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+                if (t_.hasData != 0) {
+                    DataCopyPad(prefetchValue_[s], dataGm_[static_cast<uint64_t>(starts[s])],
+                                rowParams, DataCopyPadExtParams<IdxT>{false, 0, 0, 0});
+                } else {
+                    const DataCopyExtParams wParams{
+                        1, degs[s] * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+                    DataCopyPad(prefetchWeightValue_[s], weightsGm_[static_cast<uint64_t>(starts[s])],
+                                wParams, DataCopyPadExtParams<float>{false, 0, 0, 0});
+                }
+                anyRowCopy = true;
+            } else {
+                fallback[s] = true;
+            }
+        }
+        if (anyRowCopy) {
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        }
+
+        bool anyVector = false;
+        for (uint32_t s = 0; s < count; ++s) {
+            if (prefetched[s] && degs[s] > kScalarMaxDeg) {
+                const IdxT col = metaCols_.GetValue(localBegin + s);
+                const LocalTensor<uint8_t> maskSlot = maskLocal_[s * kSlotBytes];
+                BuildEqMask<IdxT>(prefetchRow_[s], col, maskSlot, lowLocal_, highLocal_,
+                                  lowMaskLocal_, highMaskLocal_, degs[s]);
+                anyVector = true;
+            }
+        }
+        if (anyVector) {
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        }
+
+        for (uint32_t s = 0; s < count; ++s) {
+            if (!prefetched[s]) {
+                continue;
+            }
+            const IdxT col = metaCols_.GetValue(localBegin + s);
+            const uint32_t deg = degs[s];
+            uint32_t rel = deg;
+            if (deg <= kScalarMaxDeg) {
+                for (uint32_t j = 0; j < deg; ++j) {
+                    if (prefetchRow_[s].GetValue(j) == col) {
+                        rel = j;
+                        break;
+                    }
+                }
+            } else {
+                const LocalTensor<uint64_t> words =
+                    maskLocal_[s * kSlotBytes].ReinterpretCast<uint64_t>();
+                rel = FirstSetBit(words, deg);
+            }
+            if (rel < deg) {
+                if (t_.hasData != 0) {
+                    results[s] = WeightOf(static_cast<int64_t>(prefetchValue_[s].GetValue(rel)));
+                } else {
+                    results[s] = prefetchWeightValue_[s].GetValue(rel);
+                }
+            }
+        }
+
+        for (uint32_t s = 0; s < count; ++s) {
+            if (fallback[s]) {
+                const uint32_t li = localBegin + s;
+                ProcessRun(rowIds[s], blockStart + li, blockStart + li + 1, li, li + 1);
+            } else {
+                PushResult(results[s]);
+            }
+        }
+    }
+
     __aicore__ inline void PushResult(float value) {
         outLocal_.SetValue(outStage_, value);
         ++outStage_;
@@ -403,6 +734,7 @@ class CsrGetDataWeightedKernel {
     TBuf<TPosition::VECCALC> detOffBuf_;
     TBuf<TPosition::VECCALC> detWorkBuf_;
     TBuf<TPosition::VECOUT> outBuf_;
+    TBuf<TPosition::VECIN> prefetchBuf_;
 
     LocalTensor<IdxT> metaRows_;
     LocalTensor<IdxT> metaCols_;
@@ -417,6 +749,11 @@ class CsrGetDataWeightedKernel {
     LocalTensor<int32_t> detOff_;
     LocalTensor<int32_t> detWork_;
     LocalTensor<float> outLocal_;
+    LocalTensor<IdxT> prefetchIndptr_[kPrefetchSlots];
+    LocalTensor<IdxT> prefetchRow_[kPrefetchSlots];
+    LocalTensor<IdxT> prefetchValue_[kPrefetchSlots];
+    LocalTensor<float> prefetchWeightValue_[kPrefetchSlots];
+    LocalTensor<float> prefetchWeightSlot_[kWeightGroup];
 
     GlobalTensor<IdxT> indptrGm_;
     GlobalTensor<IdxT> indicesGm_;
@@ -429,6 +766,8 @@ class CsrGetDataWeightedKernel {
     int64_t outBase_ = 0;
     uint32_t outStage_ = 0;
     uint32_t rowCap_ = 0;
+    uint32_t dataCap_ = 0;
+    uint32_t streamCap_ = 0;
     bool cacheValid_ = false;
     IdxT cachedRow_ = 0;
     int64_t cachedStart_ = 0;
