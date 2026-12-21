@@ -43,6 +43,26 @@ __aicore__ inline uint64_t MaskTailBits(uint64_t bits, uint32_t len, uint32_t wo
     return (tail == 0U) ? bits : (bits & ((1ULL << tail) - 1ULL));
 }
 
+// Split an int64 row/tile of `count` elements into low/high int32 halves.
+// The split repeat count is sized from cmpCount=(count+63)&~63: Normal-mode
+// GatherMask consumes 256 B (32 int64 elements) per repeat.
+template <typename IdxT>
+__aicore__ inline void SplitInt64Halves(
+    const LocalTensor<IdxT>& idx, const LocalTensor<int32_t>& low,
+    const LocalTensor<int32_t>& high, uint32_t count) {
+    if constexpr (sizeof(IdxT) == sizeof(int64_t)) {
+        const uint32_t cmpCount = (count + 63U) & ~63U;
+        uint64_t reserved = 0;
+        const GatherMaskParams splitParams(
+            1, static_cast<uint16_t>(cmpCount / 32U), 8, 0);
+        GatherMask(low, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(1), false, 0,
+                   splitParams, reserved);
+        GatherMask(high, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(2), false, 0,
+                   splitParams, reserved);
+        PipeBarrier<PIPE_V>();
+    }
+}
+
 // Build the packed "idx[i] == colId" mask for `count` elements (count <= kTile).
 template <typename IdxT>
 __aicore__ inline void BuildEqMask(
@@ -58,14 +78,7 @@ __aicore__ inline void BuildEqMask(
     } else {
         // The compare is done on int32 halves, so both halves of every int64
         // lane are split out with the built-in GatherMask patterns.
-        uint64_t reserved = 0;
-        const GatherMaskParams splitParams(
-            1, static_cast<uint16_t>(LookupTraits<IdxT>::kTile * sizeof(int64_t) / 256U), 8, 0);
-        GatherMask(low, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(1), false, 0,
-                   splitParams, reserved);
-        GatherMask(high, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(2), false, 0,
-                   splitParams, reserved);
-        PipeBarrier<PIPE_V>();
+        SplitInt64Halves<IdxT>(idx, low, high, count);
 
         const uint64_t bits = static_cast<uint64_t>(colId);
         const int32_t colLow = static_cast<int32_t>(static_cast<uint32_t>(bits));
@@ -103,9 +116,28 @@ __aicore__ inline uint32_t CountMaskBits(const LocalTensor<uint64_t>& words, uin
     return total;
 }
 
+// Number of set bits plus the first set position (`len` when none).
+__aicore__ inline uint32_t CountMaskBitsAndFirst(
+    const LocalTensor<uint64_t>& words, uint32_t len, uint32_t* first) {
+    const uint32_t wordCount = MaskWordCount(len);
+    uint32_t total = 0;
+    uint32_t firstBit = len;
+    for (uint32_t w = 0; w < wordCount; ++w) {
+        const uint64_t bits = MaskTailBits(words.GetValue(w), len, w);
+        if (bits != 0ULL) {
+            if (firstBit == len) {
+                firstBit = (w << 6U) + static_cast<uint32_t>(GetSFFValue<1>(bits));
+            }
+            total += static_cast<uint32_t>(GetBitCount<1>(bits));
+        }
+    }
+    *first = firstBit;
+    return total;
+}
+
 // Check pairs (row[base + i], row[base + i + 1]) for i in [0, pairs) inside a
 // UB row buffer.  `base` must be 32 B aligned.  int32 ids use a vectorised
-// adjacent difference; `off` / `work` are int32 scratch of at least 4096
+// adjacent difference; `off` / `work` are int32 scratch of at least 2048
 // elements and `mask` is the packed compare mask (kMaskBytes bytes).
 // int64 ids fall back to a scalar adjacent compare (no int64 vector ops).
 template <typename IdxT>
@@ -114,7 +146,7 @@ __aicore__ inline bool CheckSortedRange(
     const LocalTensor<int32_t>& off, const LocalTensor<int32_t>& work,
     const LocalTensor<uint8_t>& mask) {
     if constexpr (sizeof(IdxT) == sizeof(int32_t)) {
-        constexpr uint32_t kChunk = 4096U;
+        constexpr uint32_t kChunk = 2048U;
         const LocalTensor<uint64_t> words = mask.template ReinterpretCast<uint64_t>();
         for (uint32_t done = 0; done < pairs; done += kChunk) {
             const uint32_t cnt = ((pairs - done) < kChunk) ? (pairs - done) : kChunk;

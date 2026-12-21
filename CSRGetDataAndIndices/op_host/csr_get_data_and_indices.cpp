@@ -33,8 +33,10 @@ constexpr size_t kInData = 4;
 constexpr uint32_t kIdTypeInt32 = 0;
 constexpr uint32_t kIdTypeInt64 = 1;
 
-// Workspace layout: one isolated 128B line per core for the match counters.
+// Workspace layout: one isolated 128B line per core for the match counters,
+// followed by one int64 phase-1 result token per input pair.
 constexpr uint64_t kCountStrideBytes = 128;
+constexpr uint64_t kRecordTokenBytes = 8;
 
 ge::graphStatus Get1DInputLen(gert::TilingContext* context, size_t index, const char* name, int64_t* len) {
     const gert::StorageShape* shape = context->GetInputShape(index);
@@ -160,7 +162,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
         OP_LOGE(context->GetNodeName(), "workspace buffer is missing");
         return ge::GRAPH_FAILED;
     }
-    workspace[0] = static_cast<size_t>(tiling->blockNum) * kCountStrideBytes + sysWorkspaceSize;
+    workspace[0] = static_cast<size_t>(tiling->blockNum) * kCountStrideBytes +
+                   static_cast<size_t>(tiling->outLen) * kRecordTokenBytes + sysWorkspaceSize;
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace optiling
