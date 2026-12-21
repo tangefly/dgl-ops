@@ -97,6 +97,8 @@ class CsrGetDataWeightedKernel {
                 rowCap_ = weightCap;
             }
         }
+        dataCap_ = (t.hasData != 0) ? (WeightedUbCaps<IdxT>::kDataBytes / sizeof(IdxT)) : rowCap_;
+        streamCap_ = (t.hasData != 0 && dataCap_ < rowCap_) ? dataCap_ : rowCap_;
     }
 
     __aicore__ inline void Process() {
@@ -252,8 +254,23 @@ class CsrGetDataWeightedKernel {
         }
 
         constexpr uint32_t kTile = LookupTraits<IdxT>::kTile;
+        constexpr uint32_t kScalarMaxDeg = 8U;
+        if (deg <= static_cast<int64_t>(kScalarMaxDeg)) {
+            // Tiny rows: scalar sequential scan directly from GM, no DMA or
+            // vector compare per query.
+            EmitScalarSmallRow(localBegin, localEnd, start, static_cast<uint32_t>(deg));
+            return;
+        }
         if (deg <= static_cast<int64_t>(kTile)) {
+            // One vector compare per query over the UB-resident row, unless a
+            // long monotone run over a sorted row can use the UB lower bound.
             EnsureRowCached(rowId, start, deg);
+            constexpr uint32_t kSmallSortedRunMin = (sizeof(IdxT) == sizeof(int32_t)) ? 16U : 64U;
+            if (runLen >= kSmallSortedRunMin && IsMonotoneQueryRun(metaCols_, localBegin, localEnd) &&
+                RowIsSorted(rowId, start, deg)) {
+                EmitMonotoneRunUb(localBegin, localEnd, start, static_cast<uint32_t>(deg));
+                return;
+            }
             for (uint32_t q = localBegin; q < localEnd; ++q) {
                 EmitFirstMatchUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
             }
@@ -264,13 +281,22 @@ class CsrGetDataWeightedKernel {
         // amortise it.
         constexpr uint32_t kMinDetectRun = (sizeof(IdxT) == sizeof(int32_t)) ? 2U : 64U;
         if (runLen >= kMinDetectRun && RowIsSorted(rowId, start, deg)) {
+            const bool monotoneQueries = IsMonotoneQueryRun(metaCols_, localBegin, localEnd);
             if (deg <= static_cast<int64_t>(rowCap_)) {
-                for (uint32_t q = localBegin; q < localEnd; ++q) {
-                    EmitLowerBoundUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
+                if (monotoneQueries) {
+                    EmitMonotoneRunUb(localBegin, localEnd, start, static_cast<uint32_t>(deg));
+                } else {
+                    for (uint32_t q = localBegin; q < localEnd; ++q) {
+                        EmitLowerBoundUb(metaCols_.GetValue(q), start, static_cast<uint32_t>(deg));
+                    }
                 }
             } else {
-                for (uint32_t q = localBegin; q < localEnd; ++q) {
-                    EmitLowerBoundGm(metaCols_.GetValue(q), start, stop);
+                if (monotoneQueries) {
+                    EmitMonotoneStream(localBegin, localEnd, start, deg);
+                } else {
+                    for (uint32_t q = localBegin; q < localEnd; ++q) {
+                        EmitLowerBoundGm(metaCols_.GetValue(q), start, stop);
+                    }
                 }
             }
             return;
@@ -360,6 +386,106 @@ class CsrGetDataWeightedKernel {
         PushResult(t_.filler);
     }
 
+    // Scalar sequential scan for tiny rows (no DMA / vector compare).
+    __aicore__ inline void EmitScalarSmallRow(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            float result = t_.filler;
+            for (uint32_t j = 0; j < deg; ++j) {
+                const int64_t pos = start + static_cast<int64_t>(j);
+                if (indicesGm_.GetValue(static_cast<uint64_t>(pos)) == col) {
+                    if (t_.hasData != 0) {
+                        result = WeightOf(static_cast<int64_t>(
+                            dataGm_.GetValue(static_cast<uint64_t>(pos))));
+                    } else {
+                        result = weightsGm_.GetValue(static_cast<uint64_t>(pos));
+                    }
+                    break;
+                }
+            }
+            PushResult(result);
+        }
+    }
+
+    // Monotone lower bound over the UB-resident sorted row for a run whose
+    // query columns are non-decreasing.
+    __aicore__ inline void EmitMonotoneRunUb(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, uint32_t deg) {
+        uint32_t pos = 0;
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            pos = LowerBoundUbFrom(rowLocal_, pos, deg, col);
+            float result = t_.filler;
+            if (pos < deg && rowLocal_.GetValue(pos) == col) {
+                result = ResultAt(start + pos, pos);
+            }
+            PushResult(result);
+        }
+    }
+
+    // Load one stream tile of indices and data/weights into UB.
+    __aicore__ inline void LoadStreamTile(int64_t start, int64_t tileBase, uint32_t tileLen) {
+        const DataCopyExtParams copyParams{1, tileLen * static_cast<uint32_t>(sizeof(IdxT)), 0, 0, 0};
+        const DataCopyPadExtParams<IdxT> padParams{false, 0, 0, 0};
+        DataCopyPad(rowLocal_, indicesGm_[static_cast<uint64_t>(start + tileBase)], copyParams,
+                    padParams);
+        if (t_.hasData != 0) {
+            DataCopyPad(dataLocal_, dataGm_[static_cast<uint64_t>(start + tileBase)], copyParams,
+                        padParams);
+        } else {
+            const DataCopyExtParams wParams{1, tileLen * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+            DataCopyPad(weightsLocal_, weightsGm_[static_cast<uint64_t>(start + tileBase)], wParams,
+                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
+    // Stream a sorted row larger than the UB cache in streamCap_ tiles and
+    // answer a monotone query run with a monotone lower bound per tile.
+    __aicore__ inline void EmitMonotoneStream(
+        uint32_t localBegin, uint32_t localEnd, int64_t start, int64_t deg) {
+        const uint32_t tileCap = streamCap_;
+        cacheValid_ = false;
+        cachedSorted_ = 0;
+        int64_t tileBase = 0;
+        uint32_t tileLen = 0;
+        uint32_t pos = 0;
+        bool loaded = false;
+        for (uint32_t q = localBegin; q < localEnd; ++q) {
+            const IdxT col = metaCols_.GetValue(q);
+            bool have = false;
+            for (;;) {
+                if (!loaded) {
+                    if (tileBase >= deg) {
+                        break;
+                    }
+                    const int64_t remaining = deg - tileBase;
+                    tileLen = static_cast<uint32_t>(
+                        remaining < static_cast<int64_t>(tileCap) ? remaining : tileCap);
+                    LoadStreamTile(start, tileBase, tileLen);
+                    loaded = true;
+                    pos = 0;
+                }
+                const uint32_t lb = LowerBoundUbFrom(rowLocal_, pos, tileLen, col);
+                if (lb < tileLen) {
+                    pos = lb;
+                    have = true;
+                    break;
+                }
+                tileBase += static_cast<int64_t>(tileLen);
+                loaded = false;
+                pos = 0;
+            }
+            float result = t_.filler;
+            if (have && rowLocal_.GetValue(pos) == col) {
+                result = ResultAt(start + tileBase + static_cast<int64_t>(pos), pos);
+            }
+            PushResult(result);
+        }
+    }
+
     __aicore__ inline void PushResult(float value) {
         outLocal_.SetValue(outStage_, value);
         ++outStage_;
@@ -429,6 +555,8 @@ class CsrGetDataWeightedKernel {
     int64_t outBase_ = 0;
     uint32_t outStage_ = 0;
     uint32_t rowCap_ = 0;
+    uint32_t dataCap_ = 0;
+    uint32_t streamCap_ = 0;
     bool cacheValid_ = false;
     IdxT cachedRow_ = 0;
     int64_t cachedStart_ = 0;

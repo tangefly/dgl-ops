@@ -59,8 +59,8 @@ __aicore__ inline void BuildEqMask(
         // The compare is done on int32 halves, so both halves of every int64
         // lane are split out with the built-in GatherMask patterns.
         uint64_t reserved = 0;
-        const GatherMaskParams splitParams(
-            1, static_cast<uint16_t>(LookupTraits<IdxT>::kTile * sizeof(int64_t) / 256U), 8, 0);
+        const uint16_t splitRepeats = static_cast<uint16_t>((cmpCount + 31U) >> 5U);
+        const GatherMaskParams splitParams(1, splitRepeats, 8, 0);
         GatherMask(low, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(1), false, 0,
                    splitParams, reserved);
         GatherMask(high, idx.template ReinterpretCast<int32_t>(), static_cast<uint8_t>(2), false, 0,
@@ -208,6 +208,63 @@ __aicore__ inline uint32_t LowerBoundUb(
         }
     }
     return start;
+}
+
+// Lower bound on a sorted UB row starting at `from`: first pos in [from, len)
+// with row[pos] >= col, or `len` when all remaining entries are smaller.
+// Gallops forward from `from` so near-adjacent queries read few entries
+// instead of restarting a full binary search.
+template <typename IdxT>
+__aicore__ inline uint32_t LowerBoundUbFrom(
+    const LocalTensor<IdxT>& row, uint32_t from, uint32_t len, IdxT col) {
+    if (from >= len) {
+        return len;
+    }
+    if (row.GetValue(from) >= col) {
+        return from;
+    }
+    uint32_t lo = from;
+    uint32_t step = 1U;
+    uint32_t hi = len;
+    while (step < len - lo) {
+        const uint32_t probe = lo + step;
+        if (row.GetValue(probe) >= col) {
+            hi = probe;
+            break;
+        }
+        lo = probe;
+        step <<= 1U;
+    }
+    uint32_t first = lo + 1U;
+    uint32_t last = hi;
+    while (first < last) {
+        const uint32_t mid = first + ((last - first) >> 1U);
+        if (row.GetValue(mid) < col) {
+            first = mid + 1U;
+        } else {
+            last = mid;
+        }
+    }
+    return first;
+}
+
+// Query-column monotonicity over metaCols_[begin, end) (UB scalar reads,
+// no GM traffic).  Runs of length 1 are trivially monotone.
+template <typename IdxT>
+__aicore__ inline bool IsMonotoneQueryRun(
+    const LocalTensor<IdxT>& cols, uint32_t begin, uint32_t end) {
+    if (end - begin <= 1U) {
+        return true;
+    }
+    IdxT prev = cols.GetValue(begin);
+    for (uint32_t i = begin + 1U; i < end; ++i) {
+        const IdxT cur = cols.GetValue(i);
+        if (cur < prev) {
+            return false;
+        }
+        prev = cur;
+    }
+    return true;
 }
 
 // upper_bound on a UB-resident sorted row: first pos with row[pos] > col.
